@@ -1030,6 +1030,40 @@ def render_experiment_final(groups, labels, kind, size=DEFAULT_SIZE):
         return _png(fig)
 
 
+RUNTIME_TITLE = "Runtime per run"
+
+
+def render_experiment_runtime(groups, labels, size=DEFAULT_SIZE):
+    """Wall-clock time of every run per configuration: box plot plus the single runs (seconds,
+    or minutes / hours for long runs)."""
+    with _lock, matplotlib.rc_context(_rc()):
+        fig, ax = _figure(*size, MARGIN_LEFT_FIT)
+        n = max(len(labels), 1)
+        ax.set_xlim(0.4, n + 0.6)
+        ax.grid(axis="x", visible=False)
+        times = [np.asarray([r.get("seconds", math.nan) for r in g], dtype=float) for g in groups]
+        longest = max((float(np.nanmax(t)) for t in times if len(t) and np.isfinite(t).any()), default=0.0)
+        unit, div = ("h", 3600.0) if longest >= 2 * 3600 else ("min", 60.0) if longest >= 120 else ("s", 1.0)
+        rng = np.random.default_rng(0)
+        for i, (t, label) in enumerate(zip(times, labels)):
+            v = t[np.isfinite(t)] / div
+            if not len(v):
+                continue
+            color = style.CATEGORICAL[i % len(style.CATEGORICAL)]
+            ax.boxplot([v], positions=[i + 1], widths=0.5, showfliers=False, patch_artist=True,
+                       boxprops=dict(facecolor=matplotlib.colors.to_rgba(color, 0.18), edgecolor=color, linewidth=1.2),
+                       medianprops=dict(color=color, linewidth=2), whiskerprops=dict(color=color, linewidth=1),
+                       capprops=dict(color=color, linewidth=1))
+            ax.scatter(i + 1 + rng.uniform(-0.16, 0.16, len(v)), v, s=11, color=color, alpha=0.75, linewidths=0.4,
+                       edgecolors=_panel(), zorder=3)
+        ax.set_ylim(bottom=0)
+        ax.set_ylabel(f"runtime ({unit})", labelpad=4)
+        ax.yaxis.set_major_formatter(FuncFormatter(_short_number))
+        ax.set_xticks(np.arange(1, n + 1))
+        ax.set_xticklabels([_short_label(l) for l in labels] if labels else [""])
+        return _png(fig)
+
+
 def render_experiment_convergence(groups, labels, kind, generations, size=DEFAULT_SIZE):
     """Median of the compared value over the generations, with the IQR band."""
     with _lock, matplotlib.rc_context(_rc()):
@@ -1243,6 +1277,9 @@ def _report_plots(kind, groups, labels, generations):
     for view in DYNAMICS_VIEWS:
         out.append((EXPERIMENT_DYNAMICS_TITLES[view], EXPERIMENT_CAPTIONS[view],
                     render_experiment_dynamics(view, groups, labels, kind, generations, REPORT_PLOT)))
+    out.append((RUNTIME_TITLE, "Wall-clock time of each run (one dot per run); box: IQR of the runs, line: "
+                               "median. Depends on the computer and on how many runs ran in parallel.",
+                render_experiment_runtime(groups, labels, REPORT_PLOT)))
     return out
 
 
@@ -1254,7 +1291,7 @@ def experiment_plots_zip(sets, labels, generations):
     background as in the report. sets: list of (problem name, kind, groups)."""
     import re
     import zipfile
-    views = [("final", None), ("convergence", None)] + [(v, v) for v in DYNAMICS_VIEWS]
+    views = [("final", None), ("convergence", None)] + [(v, v) for v in DYNAMICS_VIEWS] + [("runtime", None)]
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, kind, groups in sets:
@@ -1266,6 +1303,8 @@ def experiment_plots_zip(sets, labels, generations):
                             data = render_experiment_final(groups, labels, kind, ZIP_PLOT)
                         elif key == "convergence":
                             data = render_experiment_convergence(groups, labels, kind, generations, ZIP_PLOT)
+                        elif key == "runtime":
+                            data = render_experiment_runtime(groups, labels, ZIP_PLOT)
                         else:
                             data = render_experiment_dynamics(view, groups, labels, kind, generations, ZIP_PLOT)
                     zf.writestr(f"{folder}/{k:02d}_{key}.{fmt}", data)

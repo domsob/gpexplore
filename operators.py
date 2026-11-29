@@ -120,6 +120,7 @@ KINDS = {k.key: k for k in (
 BUILTIN = {
     "fitness": ("MSE", "MAE", "RMSE", "MSE + linear scaling"),
     "selection": ("Tournament", "Double tournament", "Roulette", "Stochastic universal sampling", "Lexicase",
+                  "Batch Tournament", "Batch Lexicase",
                   "Epsilon-Lexicase", "Fixed Epsilon-Lexicase", "DS Lexicase", "DS Epsilon-Lexicase", "IDS Lexicase",
                   "IDS Epsilon-Lexicase", "ROIDS", "Random", "Best", "Worst"),
     "crossover": ("One-point", "Leaf-biased"),
@@ -140,6 +141,7 @@ CONTROLLABLE = {
     "distance_interval": (1, None, int), "outlier_rate": (0.0, 1.0, float),
     "max_tree_depth": (1, 1000, int), "max_tree_size": (1, None, int), "elitism": (0, None, int),
     "inner_node_probability": (0.0, 1.0, float),   # leaf-biased crossover
+    "case_batch_size": (1, None, int),             # batch tournament / batch lexicase
     "subtree_min_depth": (0, 90, int), "subtree_max_depth": (0, 90, int),   # new subtrees of mutations
 }
 # Operators an adaptive control may switch: setting -> kind. The value is the name of a built-in
@@ -150,7 +152,8 @@ CHOICES = {"selection_method": "selection", "crossover_type": "crossover", "muta
 OPTIONS = {"subtree_method": ("Full", "Grow", "Ramped Half-n-Half"),
            "ephemeral_mode": ("One constant", "All constants"),
            "double_tournament_order": ("Fitness first", "Size first"),
-           "downsampling": ("None", "Random", "Informed")}
+           "downsampling": ("None", "Random", "Informed"),
+           "batch_order": ("Shuffled", "By difficulty")}
 SWITCHABLE = list(CHOICES) + list(OPTIONS)   # everything changed by name rather than by number
 # Earlier names of built-in choices (settings files, scripts and controllers written before the rename).
 RENAMED = {"Leaf-biased (90/10)": "Leaf-biased"}

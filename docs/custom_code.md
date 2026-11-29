@@ -210,6 +210,7 @@ def depth_schedule(state, params) -> dict
 | `elitism` | ≥ 0 (at most population size − 1) | int |
 | `inner_node_probability` (leaf-biased crossover) | 0 – 1 | float: probability that the crossover point is an inner node |
 | `subtree_min_depth`, `subtree_max_depth` (new subtrees of uniform mutation and `random_subtree`) | 0 – 90 | int; if min > max, the two are swapped |
+| `case_batch_size` (batch tournament, batch lexicase) | ≥ 1 | int: training cases per batch |
 
 **Operators**: the value is a name, i.e. a built-in choice as shown in the dropdown, or the name of one of your saved custom operators of that kind.
 
@@ -228,6 +229,7 @@ def depth_schedule(state, params) -> dict
 | `ephemeral_mode` | `"One constant"`, `"All constants"`: what the ephemeral mutation changes |
 | `double_tournament_order` | `"Fitness first"`, `"Size first"`: which tournament of double tournament comes first |
 | `downsampling` | `"None"`, `"Random"`, `"Informed"`: down-sampling for the selection methods without one of their own (all except the DS / IDS methods and ROIDS), also for custom selections |
+| `batch_order` | `"Shuffled"`, `"By difficulty"`: batch tournament with shuffled cases (BTSS) or cases sorted by difficulty, hardest first (BTS) |
 
 The variation settings act whenever their operator is used, also while an adaptive control switches between operators (e.g. `subtree_max_depth` counts as soon as `mutation_type` becomes `"Uniform (subtree)"` or `"Mixed"`).
 

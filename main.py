@@ -1302,6 +1302,14 @@ async def main(page: ft.Page):
     s_rho = ParamSlider("", "parent_sampling_rate", 0.01, 0.2, lambda v: f"{v:.2f}", divisions=19, width=W, compact=True)
     s_k = ParamSlider("", "distance_interval", 1, 50, lambda v: f"{int(v)}", width=W, compact=True)
     s_gamma = ParamSlider("", "outlier_rate", 0.0, 0.3, lambda v: f"{v:.3f}".rstrip("0").rstrip("."), divisions=120, width=W, compact=True)
+    s_case_batch = ParamSlider("", "case_batch_size", 1, 20, lambda v: f"{int(v)}", width=W, compact=True)
+
+    def changed_batch_order(e):
+        config.batch_order = batch_order_dd.value
+
+    batch_order_dd = small_dropdown(config.batch_order, [(o, o) for o in operators.OPTIONS["batch_order"]],
+                                    changed_batch_order)
+    batch_order_dd.width = 326
     s_min_depth = ParamSlider("", "min_initial_tree_depth", 1, 8, lambda v: f"{int(v)}", width=W, compact=True, on_commit=depth_commit)
     s_max_depth = ParamSlider("", "max_initial_tree_depth", 2, 9, lambda v: f"{int(v)}", width=W, compact=True, on_commit=depth_commit)
     s_max_tree = ParamSlider("", "max_tree_depth", 10, 30, lambda v: f"{int(v)}", width=W, compact=True)
@@ -1317,7 +1325,10 @@ async def main(page: ft.Page):
         locked = run_state["locked"] if locked is None else locked
         method = config.selection_method
         free = adaptive()
-        s_tourn.disabled = locked or not (free or method in ("Tournament", "Double tournament", "ROIDS"))
+        s_tourn.disabled = locked or not (free or method in ("Tournament", "Double tournament", "ROIDS",
+                                                              "Batch Tournament"))
+        s_case_batch.disabled = locked or not (free or method in ("Batch Tournament", "Batch Lexicase"))
+        batch_order_dd.disabled = locked or not (free or method == "Batch Tournament")
         s_parsimony.disabled = dt_order_dd.disabled = locked or not (free or method == "Double tournament")
         s_eps.disabled = locked or not (free or method == "Fixed Epsilon-Lexicase")
         own = method in gp.DOWNSAMPLED_METHODS          # methods with a down-sampling of their own
@@ -2228,7 +2239,8 @@ async def main(page: ft.Page):
                 [
                     ft.Container(mono(name, size=13) if name_mono else ft.Text(name, size=13, color=S.INK,
                                                                               weight=ft.FontWeight.W_500), width=240),
-                    ft.Container(tag(kind) if kind else None, width=100, alignment=ft.Alignment.CENTER_LEFT),
+                    *([] if kind is None else
+                      [ft.Container(tag(kind) if kind else None, width=100, alignment=ft.Alignment.CENTER_LEFT)]),
                     ft.Text(description, size=13, color=S.INK, expand=True),
                     ft.Container(control, width=control_width, alignment=ft.Alignment.CENTER_LEFT),
                 ],
@@ -2239,7 +2251,8 @@ async def main(page: ft.Page):
         )
 
     def list_header(*labels, control_width=410):
-        widths = [240, 100, None, control_width]
+        """Column titles: name, (type,) description, value; without a type column for three labels."""
+        widths = [240, 100, None, control_width] if len(labels) == 4 else [240, None, control_width]
         return ft.Container(
             ft.Row([ft.Container(caps(l, size=9.5), width=w, expand=w is None) for l, w in zip(labels, widths)],
                    spacing=16),
@@ -2494,53 +2507,44 @@ async def main(page: ft.Page):
     expert_switch = ft.Switch(value=config.expert_mode, on_change=toggle_expert)
 
     advanced_card = card(ft.Column([
-        list_header("Advanced parameter", "Scope", "Description", "Value"),
-        list_row("Parsimony size", "GP", "Double tournament: the smaller of two individuals wins with "
+        list_header("Advanced parameter", "Description", "Value"),
+        list_row("Parsimony size", None, "Double tournament: the smaller of two individuals wins with "
                  "probability size / 2.",
                  s_parsimony.control, name_mono=False),
-        list_row("Tournament order", "GP", "Double tournament: which of the two tournaments comes first.", dt_order_dd, name_mono=False),
-        list_row("Fixed ε", "GP", "Error tolerance per case (ε-lexicase with fixed ε).", s_eps.control, name_mono=False),
-        list_row("Parent sampling rate s", "GP", "Share of the population used to measure distances "
+        list_row("Tournament order", None, "Double tournament: which of the two tournaments comes first.", dt_order_dd, name_mono=False),
+        list_row("Fixed ε", None, "Error tolerance per case (ε-lexicase with fixed ε).", s_eps.control, name_mono=False),
+        list_row("Parent sampling rate s", None, "Share of the population used to measure distances "
                  "between training cases (informed down-sampling and ROIDS).", s_rho.control, name_mono=False),
-        list_row("Distance interval k", "GP", "Generations between two updates of the case distances "
+        list_row("Distance interval k", None, "Generations between two updates of the case distances "
                  "(informed down-sampling and ROIDS).", s_k.control, name_mono=False),
-        list_row("Crossover", "GP", "One-point subtree crossover; leaf-biased picks the crossover point "
+        list_row("Crossover", None, "One-point subtree crossover; leaf-biased picks the crossover point "
                  "among the inner nodes with the probability below (Koza).", operator_control("crossover"),
                  name_mono=False),
-        list_row("Inner-node probability", "GP", "Leaf-biased crossover: probability that the crossover point "
+        list_row("Inner-node probability", None, "Leaf-biased crossover: probability that the crossover point "
                  "is an inner node rather than a leaf (Koza: 0.9).", s_inner.control, name_mono=False),
-        list_row("Mutation", "GP", "Uniform: new random subtree; node replacement: one node by one of the same "
+        list_row("Mutation", None, "Uniform: new random subtree; node replacement: one node by one of the same "
                  "arity; shrink: subtree by one of its own subtrees; ephemeral: change constants; mixed: "
                  "one of these at random.", operator_control("mutation"), name_mono=False),
-        list_row("New subtree depth", "GP", "Uniform mutation (and random_subtree of custom mutations): "
+        list_row("New subtree depth", None, "Uniform mutation (and random_subtree of custom mutations): "
                  "minimum and maximum depth of the new subtree.",
                  ft.Row([s_sub_min.control, s_sub_max.control], spacing=10), name_mono=False),
-        list_row("New subtree method", "GP", "How the new subtree is built: full (all leaves at the drawn "
+        list_row("New subtree method", None, "How the new subtree is built: full (all leaves at the drawn "
                  "depth), grow (leaves at any depth) or ramped half-and-half (either, at random).", subtree_dd,
                  name_mono=False),
-        list_row("Ephemeral mutation", "GP", "Ephemeral mutation: replaces one random constant of the tree "
+        list_row("Ephemeral mutation", None, "Ephemeral mutation: replaces one random constant of the tree "
                  "or all of them by new random values.", ephemeral_dd, name_mono=False),
-        list_row("Fitness function", "GP", "Symbolic regression only. Linear scaling (Keijzer 2003) fits "
+        list_row("Fitness function", None, "Symbolic regression only. Linear scaling (Keijzer 2003) fits "
                  "a + b·f(x) to the data before measuring the error.", operator_control("fitness"), name_mono=False),
-        list_row("Random constants", "GP", "Symbolic regression only: range of the integer random constants "
+        list_row("Random constants", None, "Symbolic regression only: range of the integer random constants "
                  "(ERC).", ft.Row([s_erc_lo.control, s_erc_hi.control], spacing=10), name_mono=False),
-        list_row("Bloat control", "GP", "Depth limit (always), additionally a size limit, or lexicographic "
+        list_row("Bloat control", None, "Depth limit (always), additionally a size limit, or lexicographic "
                  "parsimony: equal fitness → smaller tree wins tournaments.", operator_control("bloat"), name_mono=False),
-        list_row("Max. tree size", "GP", "Maximum number of nodes (with the size limit).", s_size.control,
+        list_row("Max. tree size", None, "Maximum number of nodes (with the size limit).", s_size.control,
                  name_mono=False),
-        list_row("Adaptive control", "GP", "Changes parameters during the run, e.g. with the generation or the "
+        list_row("Adaptive control", None, "Changes parameters during the run, e.g. with the generation or the "
                  "diversity: presets, or your own Python function (Add / edit custom operators → Adaptive control). "
                  "Its effect: the plot view \"Parameters over generations\".", operator_control("control"),
                  name_mono=False),
-        list_row("Numba acceleration", "App", "Evaluates regression trees and runs lexicase selection as "
-                 "compiled code (numba): same results, shorter runs." + ("" if fast.AVAILABLE else
-                 " Not available: numba is not installed."), numba_switch, name_mono=False),
-        list_row("Deep-tree acceleration", "App", "Symbolic regression: children are evaluated only from the changed "
-                 "subtree upwards (Langdon & Banzhaf 2022); off: as in DEAP. Same results, shorter runs.",
-                 deep_switch, name_mono=False),
-        list_row("Expert mode", "App", "Number fields instead of sliders, everywhere in the app: values outside "
-                 "the slider ranges become possible, only real limits remain (e.g. probabilities 0 – 1). "
-                 "Switching back moves such values to the nearest end of the slider.", expert_switch, name_mono=False),
     ], spacing=0), padding=0)
     advanced_card.visible = config.show_advanced
 
@@ -2604,6 +2608,7 @@ async def main(page: ft.Page):
         seed_field.value, seed_field.error = str(config.seed), None
         subtree_dd.value, ephemeral_dd.value = config.subtree_method, config.ephemeral_mode
         dt_order_dd.value, downsampling_dd.value = config.double_tournament_order, config.downsampling
+        batch_order_dd.value = config.batch_order
         numba_switch.value = config.numba_acceleration and fast.AVAILABLE
         deep_switch.value = config.deep_acceleration
         exp_seed_field.value, exp_seed_field.error = str(config.exp_seed), None
@@ -2625,26 +2630,30 @@ async def main(page: ft.Page):
             ft.Row([page_intro("Additional parameters"), ft.Container(expand=True), operator_btn],
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
             card(ft.Column([
-                list_header("Parameter", "Scope", "Description", "Value"),
-                list_row("Selection method", "GP", "Method for selecting individuals for the next generation.", operator_control("selection"), name_mono=False),
-                list_row("Tournament size", "GP", "Size of each tournament (tournament, double tournament and ROIDS).", s_tourn.control, name_mono=False),
-                list_row("Down-sampling", "GP", "Selection on a random or informed subset of the training cases, "
+                list_header("Parameter", "Description", "Value"),
+                list_row("Selection method", None, "Method for selecting individuals for the next generation.", operator_control("selection"), name_mono=False),
+                list_row("Tournament size", None, "Size of each tournament (tournament, double tournament, ROIDS and "
+                         "batch tournament).", s_tourn.control, name_mono=False),
+                list_row("Case batch size b", None, "Batch tournament and batch lexicase: training cases per batch; "
+                         "individuals are compared by their mean error on a batch (b = 1: per case).",
+                         s_case_batch.control, name_mono=False),
+                list_row("Batch order", None, "Batch tournament: cases shuffled into batches (BTSS) or sorted by "
+                         "difficulty, hardest first (BTS, de Melo et al. 2019).", batch_order_dd, name_mono=False),
+                list_row("Down-sampling", None, "Selection on a random or informed subset of the training cases, "
                          "new in each generation (for the methods without their own down-sampling).", downsampling_dd,
                          name_mono=False),
-                list_row("Down-sample rate d", "GP", "Share of training cases in each down-sample (down-sampling setting, "
+                list_row("Down-sample rate d", None, "Share of training cases in each down-sample (down-sampling setting, "
                          "DS / IDS lexicase methods and ROIDS).", s_ds.control, name_mono=False),
-                list_row("Outlier rate γ", "GP", "Share of training cases with the highest mean error that are "
+                list_row("Outlier rate γ", None, "Share of training cases with the highest mean error that are "
                          "excluded before down-sampling (ROIDS only).", s_gamma.control, name_mono=False),
-                list_row("Initialization method", "GP", "How the individuals of the first generation are created.", operator_control("initialization"), name_mono=False),
-                list_row("Min. initial tree depth", "GP", "Minimum tree depth of the individuals in the first generation.", s_min_depth.control, name_mono=False),
-                list_row("Max. initial tree depth", "GP", "Maximum tree depth of the individuals in the first generation.", s_max_depth.control, name_mono=False),
-                list_row("Max. tree depth", "GP", "Maximum tree depth allowed after crossover and mutation.", s_max_tree.control, name_mono=False),
-                list_row("Elitism", "GP", "Best individuals copied unchanged into the next generation.", s_elite.control,
+                list_row("Initialization method", None, "How the individuals of the first generation are created.", operator_control("initialization"), name_mono=False),
+                list_row("Min. initial tree depth", None, "Minimum tree depth of the individuals in the first generation.", s_min_depth.control, name_mono=False),
+                list_row("Max. initial tree depth", None, "Maximum tree depth of the individuals in the first generation.", s_max_depth.control, name_mono=False),
+                list_row("Max. tree depth", None, "Maximum tree depth allowed after crossover and mutation.", s_max_tree.control, name_mono=False),
+                list_row("Elitism", None, "Best individuals copied unchanged into the next generation.", s_elite.control,
                          name_mono=False),
-                list_row("Random seed", "GP", "Same seed and settings give the same run; 0 = a new random run each time.",
+                list_row("Random seed", None, "Same seed and settings give the same run; 0 = a new random run each time.",
                          seed_field, name_mono=False),
-                list_row("Plot adjustment", "App", "Use fixed, problem-specific axis limits instead of autoscaling.", plot_adjust_switch, name_mono=False),
-                list_row("Inter-generation pause", "App", "Minimum pause between two displayed generations. Can be changed during a run.", s_pause.control, name_mono=False),
             ], spacing=0), padding=0),
             ft.Row([advanced_switch, ft.Text("Show advanced settings / parameters", size=13, color=S.INK),
                     ft.Container(expand=True), settings_reset_btn],
@@ -2656,6 +2665,30 @@ async def main(page: ft.Page):
     )
     parameters_view = ft.Container(
         parameters_column,
+        padding=ft.Padding.only(left=32, right=32, top=24, bottom=24), expand=True,
+    )
+
+    # ---- Settings tab: settings of the app (not of a run) ----------------------------
+
+    app_card = card(ft.Column([
+        list_header("App setting", "Description", "Value"),
+        list_row("Plot adjustment", None, "Use fixed, problem-specific axis limits instead of autoscaling.",
+                 plot_adjust_switch, name_mono=False),
+        list_row("Inter-generation pause", None, "Minimum pause between two displayed generations. Can be changed "
+                 "during a run.", s_pause.control, name_mono=False),
+        list_row("Numba acceleration", None, "Evaluates regression trees and runs lexicase selection as "
+                 "compiled code (numba): same results, shorter runs." + ("" if fast.AVAILABLE else
+                 " Not available: numba is not installed."), numba_switch, name_mono=False),
+        list_row("Deep-tree acceleration", None, "Symbolic regression: children are evaluated only from the changed "
+                 "subtree upwards (Langdon & Banzhaf 2022); off: as in DEAP. Same results, shorter runs.",
+                 deep_switch, name_mono=False),
+        list_row("Expert mode", None, "Number fields instead of sliders, everywhere in the app: values outside "
+                 "the slider ranges become possible, only real limits remain (e.g. probabilities 0 – 1). "
+                 "Switching back moves such values to the nearest end of the slider.", expert_switch, name_mono=False),
+    ], spacing=0), padding=0)
+
+    settings_view = ft.Container(
+        ft.Column([page_intro("Settings"), app_card], spacing=20, scroll=ft.ScrollMode.AUTO),
         padding=ft.Padding.only(left=32, right=32, top=24, bottom=24), expand=True,
     )
 
@@ -2714,6 +2747,7 @@ async def main(page: ft.Page):
                  ("parsimony_size", "parsimony size", None), ("double_tournament_order", "order", None),
                  ("lexicase_epsilon", "fixed ε", None),
                  ("downsampling", "down-sampling", None), ("ds_rate", "down-sample rate", None), ("initialization", "init", None),
+                 ("case_batch_size", "case batch", None), ("batch_order", "batch order", None),
                  ("max_tree_depth", "max depth", None), ("crossover_type", "crossover type", None),
                  ("inner_node_probability", "inner nodes", None),
                  ("mutation_type", "mutation type", None), ("subtree_min_depth", "subtree min. depth", None),
@@ -3231,6 +3265,8 @@ async def main(page: ft.Page):
         size = size or exp_sizes[which]
         if which == "exp_final":
             return plots.render_experiment_final(groups, labels, kind, size)
+        if exp_view["mode"] == "runtime":
+            return plots.render_experiment_runtime(groups, labels, size)
         if exp_view["mode"] != "main":
             return plots.render_experiment_dynamics(exp_view["mode"], groups, labels, kind, exp_generations(), size)
         return plots.render_experiment_convergence(groups, labels, kind, exp_generations(), size)
@@ -3242,7 +3278,8 @@ async def main(page: ft.Page):
     exp_conv_menu = ft.PopupMenuButton(
         content=ft.Row([exp_conv_title, ft.Icon(ft.Icons.EXPAND_MORE, size=16, color=S.MUTED)], spacing=2, tight=True),
         items=[ft.PopupMenuItem(content=ft.Text(label, size=13, color=S.INK), data=key, on_click=pick_exp_view)
-               for key, label in [("main", "Compared value over generations")] + list(plots.DYNAMICS_VIEWS.items())],
+               for key, label in [("main", "Compared value over generations")] + list(plots.DYNAMICS_VIEWS.items())
+               + [("runtime", plots.RUNTIME_TITLE)]],
         tooltip="Choose what this plot shows", menu_position=ft.PopupMenuPosition.UNDER, bgcolor=S.PANEL)
 
     def exp_resized(which):
@@ -3398,6 +3435,7 @@ async def main(page: ft.Page):
         exp_final_title.value = (("Final " + metric) if kind == "sr" else
                                  f"Success rate (95 % CI) and {metric}")
         exp_conv_title.value = (f"Median {metric} over the runs (IQR band)" if exp_view["mode"] == "main" else
+                                "Runtime per run" if exp_view["mode"] == "runtime" else
                                 f"{plots.EXPERIMENT_DYNAMICS_TITLES[exp_view['mode']]} · median over the runs"
                                 if exp_view["mode"] != "blocks" else plots.EXPERIMENT_DYNAMICS_TITLES["blocks"])
         title = problem_title(exp["view"]) if exp["view"] else ""
@@ -3658,7 +3696,7 @@ async def main(page: ft.Page):
     tab_bar = ft.TabBar(
         tabs=[tab("Run", ft.Icons.PLAY_ARROW_OUTLINED), tab("Function & Terminal Set", ft.Icons.FUNCTIONS),
               tab("Additional Parameters", ft.Icons.TUNE), tab("Experiments", ft.Icons.SCIENCE_OUTLINED),
-              tab("Info", ft.Icons.INFO_OUTLINE)],
+              tab("Settings", ft.Icons.SETTINGS_OUTLINED), tab("Info", ft.Icons.INFO_OUTLINE)],
         scrollable=True, tab_alignment=ft.TabAlignment.START, divider_color=ft.Colors.TRANSPARENT,
         indicator_color=S.ACCENT, indicator_thickness=2, indicator_size=ft.TabBarIndicatorSize.LABEL,
         label_color=S.INK, unselected_label_color=S.MUTED,
@@ -3690,10 +3728,10 @@ async def main(page: ft.Page):
             current_tab["index"] = e.control.selected_index
 
     tabs = ft.Tabs(
-        length=5, selected_index=0, animation_duration=0, expand=True, on_change=tab_changed,
+        length=6, selected_index=0, animation_duration=0, expand=True, on_change=tab_changed,
         content=ft.Column(
             [header, ft.TabBarView(controls=[run_view, primitives_view, parameters_view,
-                                             experiments_view, about_view], expand=True)],
+                                             experiments_view, settings_view, about_view], expand=True)],
             spacing=0, expand=True,
         ),
     )

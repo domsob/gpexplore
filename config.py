@@ -71,6 +71,10 @@ parent_sampling_rate = 0.01
 distance_interval = 10
 # ROIDS (Geiger et al. 2026): share γ of cases excluded as outliers, default 0.05.
 outlier_rate = 0.05
+# Batch tournament (de Melo et al. 2019) and batch (ε-)lexicase (Aenugu & Spector 2019, Geiger et al. 2024):
+# training cases in batches of this size; batch tournament: cases shuffled (BTSS) or sorted by difficulty (BTS)
+case_batch_size = 4
+batch_order = "Shuffled"                # "Shuffled" | "By difficulty"
 initialization = "Ramped Half-n-Half"
 min_initial_tree_depth = 2
 max_initial_tree_depth = 5
@@ -127,7 +131,8 @@ RUN_SETTING_KEYS = [
     "target_function", "generations", "population_size", "crossover_probability",
     "mutation_probability", "add_func", "sub_func", "mul_func", "protectedDiv_func",
     "analyticQuotient_func", "neg_func", "sin_func", "cos_func", "int101_erc",
-    "selection_method", "tourn_size", "parsimony_size", "double_tournament_order", "lexicase_epsilon", "downsampling", "ds_rate", "parent_sampling_rate", "distance_interval", "outlier_rate", "initialization", "min_initial_tree_depth",
+    "selection_method", "tourn_size", "parsimony_size", "double_tournament_order", "lexicase_epsilon", "downsampling", "ds_rate", "parent_sampling_rate", "distance_interval", "outlier_rate", "case_batch_size",
+    "batch_order", "initialization", "min_initial_tree_depth",
     "max_initial_tree_depth", "max_tree_depth", "crossover_type", "inner_node_probability", "mutation_type",
     "subtree_min_depth", "subtree_max_depth", "subtree_method", "ephemeral_mode", "bloat_control",
     "max_tree_size", "elitism", "fitness_function", "erc_lo", "erc_hi", "seed", "numba_acceleration", "deep_acceleration", "parameter_control", "training_X", "training_y", "validation_X", "validation_y",

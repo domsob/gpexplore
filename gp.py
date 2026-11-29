@@ -264,6 +264,8 @@ SELECTION_METHODS = [
     ("Roulette", "Roulette wheel (fitness-proportionate)"),
     ("Stochastic universal sampling", "Stochastic universal sampling (Baker)"),
     ("Lexicase", "Lexicase (Spector)"),
+    ("Batch Tournament", "Batch tournament (de Melo et al.)"),
+    ("Batch Lexicase", "Batch (ε-)lexicase (Aenugu & Spector)"),
     ("Epsilon-Lexicase", "ε-Lexicase (La Cava et al.)"),
     ("Fixed Epsilon-Lexicase", "ε-Lexicase with fixed ε"),
     ("DS Lexicase", "Down-sampled lexicase (Hernandez et al.)"),
@@ -427,6 +429,9 @@ class Selector:
         self.parent_rate = settings["parent_sampling_rate"]
         self.interval = settings["distance_interval"]
         self.outlier_rate = settings["outlier_rate"]
+        self.case_batch_size = int(settings.get("case_batch_size", config.DEFAULTS["case_batch_size"]))
+        self.batch_order = settings.get("batch_order", config.DEFAULTS["batch_order"])
+        self.kind = settings["problem"].kind if settings.get("problem") is not None else "sr"
         self.parsimony = settings.get("bloat_control") == "Lexicographic parsimony"
         seed = settings.get("seed") or None
         self.rng = np.random.default_rng(seed)
@@ -488,6 +493,44 @@ class Selector:
     def _distances_done(self, kind, distances):
         self.distances, self.distance_kind, self.distance_age = distances, kind, 0
 
+    def _batches(self, errors, shuffle):
+        """The training cases in batches of case_batch_size: shuffled, or sorted by difficulty (mean error of
+        the population, hardest first, as in de Melo et al. 2019)."""
+        n_cases = errors.shape[1]
+        size = max(1, min(int(self.case_batch_size), n_cases))
+        order = (self.rng.permutation(n_cases) if shuffle else
+                 np.argsort(-errors.mean(axis=0), kind="stable"))
+        return [order[i:i + size] for i in range(0, n_cases, size)]
+
+    def _batch_tournament(self, population, k):
+        """Batch tournament selection (de Melo, Vargas & Banzhaf 2019): each tournament compares its
+        individuals on one batch of cases (mean error on it), batch after batch; when all batches are used,
+        new ones are made. Shuffled cases: BTSS; sorted by difficulty: BTS."""
+        errors = np.array([ind.errors for ind in population], dtype=float)
+        shuffle = self.batch_order != "By difficulty"
+        chosen, batches, b = [], [], 0
+        for _ in range(k):
+            if b >= len(batches):
+                batches, b = self._batches(errors, shuffle), 0
+            fit = errors[:, batches[b]].mean(axis=1)
+            b += 1
+            row = self.rng.integers(len(population), size=self.tourn_size)
+            key = (lambda i: (fit[i], len(population[i]))) if self.parsimony else (lambda i: fit[i])
+            chosen.append(min(row, key=key))
+        return [population[i] for i in chosen]
+
+    def _batch_lexicase(self, population, k):
+        """Batch lexicase (Aenugu & Spector 2019; for regression batch-ε-lexicase, Geiger et al. 2024):
+        the cases are shuffled into batches each generation, the mean error on each batch is a 'case' of
+        (ε-)lexicase selection (ε for symbolic regression)."""
+        errors = np.array([ind.errors for ind in population], dtype=float)
+        batches = self._batches(errors, True)
+        batch_errors = np.stack([errors[:, bt].mean(axis=1) for bt in batches], axis=1)
+        self.selections += 1
+        chosen = epsilon_lexicase(batch_errors, k, np.arange(len(batches)), self.rng, epsilon=self.kind == "sr",
+                                  use_numba=self.use_numba)
+        return [population[i] for i in chosen]
+
     def _select(self, population, k):
         # the method may change between generations (adaptive control): no stale down-sample, and
         # outliers only in generations selected by ROIDS
@@ -542,6 +585,10 @@ class Selector:
             # tournaments of two, or the other way round
             return tools.selDoubleTournament(population, k, fitness_size=self.tourn_size,
                                              parsimony_size=self.parsimony_size, fitness_first=self.fitness_first)
+        if self.method == "Batch Tournament":
+            return self._batch_tournament(population, k)
+        if self.method == "Batch Lexicase":
+            return self._batch_lexicase(population, k)
         if self.method in ("Roulette", "Stochastic universal sampling"):
             spin = roulette if self.method == "Roulette" else stochastic_universal_sampling
             return [population[i] for i in spin(adjusted_fitness(population), k, self.rng)]
@@ -1465,6 +1512,7 @@ class GPRun:
             selector.ds_rate, selector.outlier_rate = live["ds_rate"], live["outlier_rate"]
             selector.parent_rate, selector.interval = live["parent_sampling_rate"], int(live["distance_interval"])
             selector.parsimony = live["bloat_control"] == "Lexicographic parsimony"
+            selector.case_batch_size, selector.batch_order = int(live["case_batch_size"]), live["batch_order"]
             cxpb, mutpb = live["crossover_probability"], live["mutation_probability"]
             size = max(2, int(live["population_size"]))   # the next generation's size
             n_elite = max(0, min(int(live["elitism"]), size - 1, len(population)))
