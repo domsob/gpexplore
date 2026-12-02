@@ -2,6 +2,7 @@
 
 Target functions are plain Python expressions. User-defined expressions are
 validated with `parse_expression` (an AST whitelist), so only arithmetic,
+comparisons (for piecewise functions, e.g. (x < 0)*x**2 + (x >= 0)*x),
 a fixed set of math functions and the variables x / y are allowed.
 """
 
@@ -41,7 +42,7 @@ class Problem:
     kind: str = "sr"                # "sr" symbolic regression, "ps" program synthesis
 
     @property
-    def validation_domain(self):
+    def test_domain(self):
         """5% wider than the training domain on each side (a little extrapolation),
         unless the target is not defined there (e.g. sqrt(x) on [0, 1])."""
         lo, hi = self.domain
@@ -67,6 +68,18 @@ BUILTIN = [
     Problem("x**4 - x**3 + y**2/2 - y", 2, name="Nguyen-12"),
     # Pagie & Hogeweg (1997), defined on [-5, 5]^2
     Problem("1/(1 + x**-4) + 1/(1 + y**-4)", 2, name="Pagie-1", domain=(-5.0, 5.0)),
+    # Piecewise-defined functions on U[-1, 1] (resp. U[-1, 1]^2): each comparison is 1 where it
+    # holds and 0 elsewhere, so every term is one piece. The function sets have no conditionals,
+    # so GP can only approximate the jumps and kinks with smooth functions.
+    #   1: a jump at x = 0 (parabola, then a falling line)
+    #   2: a kink at x = 0.25 (two lines, continuous)
+    #   3: three pieces, continuous: constant, sine, parabola
+    #   4: two surfaces with a seam along x = 0
+    Problem("(x < 0)*x**2 + (x >= 0)*(1 - x)", 1, name="Piecewise-1"),
+    Problem("(x < 0.25)*(-2*x) + (x >= 0.25)*(3*x - 1.25)", 1, name="Piecewise-2"),
+    Problem("(x < -0.5)*(-1) + (x >= -0.5)*(x < 0.5)*sin(pi*x) + (x >= 0.5)*(x**2 + 0.75)", 1,
+            name="Piecewise-3"),
+    Problem("(x < 0)*(x**2 + y) + (x >= 0)*(cos(2*y) - x)", 2, name="Piecewise-4"),
 ]
 
 # Program synthesis problems in PSB1 order (Helmuth & Spector 2015), then Boolean problems
@@ -110,6 +123,8 @@ def title(problem):
 _ALLOWED_NODES = (
     ast.Expression, ast.BinOp, ast.UnaryOp, ast.Call, ast.Name, ast.Load, ast.Constant,
     ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.USub, ast.UAdd,
+    # comparisons for piecewise functions: (x < 0)*f(x) + (x >= 0)*g(x)
+    ast.Compare, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
 )
 
 
@@ -130,7 +145,9 @@ def parse_expression(text, domain=DEFAULT_DOMAIN):
     used = set()
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODES):
-            raise ExpressionError(f"Not allowed: {type(node).__name__}. Only + - * / ** and functions.")
+            raise ExpressionError(f"Not allowed: {type(node).__name__}. Only + - * / **, < <= > >= and functions.")
+        if isinstance(node, ast.Compare) and len(node.ops) > 1:
+            raise ExpressionError("One comparison per bracket: write (a < x)*(x < b), not (a < x < b).")
         if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float)):
             raise ExpressionError("Only numeric constants are allowed.")
         if isinstance(node, ast.Call):
@@ -146,6 +163,14 @@ def parse_expression(text, domain=DEFAULT_DOMAIN):
     if "x" not in used:
         raise ExpressionError("The function must use x" + (" (y alone is not enough)." if used else "."))
     inputs = 2 if "y" in used else 1
+
+    try:   # numpy has no - or unary minus for the truth values of comparisons
+        evaluate(text, np.zeros((1, inputs)))
+    except TypeError:
+        raise ExpressionError("Multiply a comparison by a number before - is applied, e.g. "
+                              "1*(x >= 0) - 1*(x < 0).") from None
+    except Exception:
+        pass   # e.g. a pole at 0: checked on the domain below
 
     lo, hi = float(domain[0]), float(domain[1])
     if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
@@ -294,26 +319,89 @@ def make_training_set(problem, size, noise, outlier_share=0.0):
     return [tuple(row) for row in X.tolist()], y.tolist()
 
 
-def make_validation_set(problem, size):
+def make_test_set(problem, size):
+    """Inputs of the test set: a grid over the test domain (noise-free targets, see make_data)."""
     if problem.inputs == 1:
-        return [(v,) for v in np.linspace(*problem.validation_domain, size).tolist()]
+        return [(v,) for v in np.linspace(*problem.test_domain, size).tolist()]
     side = max(2, int(round(math.sqrt(size))))
-    g = np.linspace(*problem.validation_domain, side)
+    g = np.linspace(*problem.test_domain, side)
     return [tuple(row) for row in np.array(np.meshgrid(g, g)).reshape(2, -1).T.tolist()]
 
 
-def make_data(problem, train_size, test_size, noise=0.0, outlier_share=0.0):
-    """Training and validation/test data for either kind of problem:
-    (train_X, train_y, test_X, test_y) with inputs as tuples."""
-    if getattr(problem, "dataset", False) and problem.kind == "sr":
-        (train_X, train_y), (test_X, test_y) = problem.train, problem.test
-        return list(train_X), list(train_y), list(test_X), list(test_y)
-    if problem.kind != "sr":
+def validation_source(problem):
+    """How a problem gets its validation set, depending on where its data come from: "generated" (synthetic
+    benchmarks: formulas, program synthesis generators; validation_set_size cases of their own), "split"
+    (imported data sets: validation_share of the training rows) or "table" (Boolean problems: the full
+    truth table is training, validation and test set)."""
+    if problem.kind == "logic":
+        return "table"
+    if getattr(problem, "dataset", False):
+        return "split"
+    return "generated"
+
+
+def split_off(X, y, share):
+    """Hold out `share` of the cases (at least one, and at least one stays): (kept X, y, held-out X, y),
+    both in their original order. Uses numpy's global random state (seeded by the callers)."""
+    n = len(y)
+    if n < 2:
+        return list(X), list(y), list(X), list(y)
+    k = min(n - 1, max(1, int(round(share * n))))
+    held = set(np.random.permutation(n)[:k].tolist())
+    keep = [i for i in range(n) if i not in held]
+    out = sorted(held)
+    return [X[i] for i in keep], [y[i] for i in keep], [X[i] for i in out], [y[i] for i in out]
+
+
+def make_data(problem, train_size, test_size, noise=0.0, outlier_share=0.0, validation_size=50,
+              validation_share=0.25, seed=None):
+    """Training, validation and test data for every kind of problem:
+    (train_X, train_y, val_X, val_y, test_X, test_y) with inputs as tuples.
+
+    Validation set (chooses the best individual of a run, see validation_source): synthetic benchmarks
+    draw `validation_size` cases of their own like the training cases (regression: same range, noise and
+    outliers); imported data sets keep their training / test split and hold out `validation_share` of their
+    training rows; Boolean problems use the full truth table for all three. Test set (only reported):
+    regression noise-free targets on a grid, program synthesis the problem's own test cases. Random draws
+    use numpy's global state (program synthesis: `seed`)."""
+    if problem.kind == "logic":
         train, test = problem.generate(train_size, test_size)
-        return ([i for i, _ in train], [o for _, o in train], [i for i, _ in test], [o for _, o in test])
+        X, y = [i for i, _ in train], [o for _, o in train]
+        return X, y, list(X), list(y), [i for i, _ in test], [o for _, o in test]
+    if getattr(problem, "dataset", False):   # imported: fixed training / test rows
+        if problem.kind == "sr":
+            (train_X, train_y), (test_X, test_y) = problem.train, problem.test
+        else:
+            train, test = problem.generate(train_size, test_size)
+            train_X, train_y = [i for i, _ in train], [o for _, o in train]
+            test_X, test_y = [i for i, _ in test], [o for _, o in test]
+        return (*split_off(list(train_X), list(train_y), validation_share), list(test_X), list(test_y))
+    if problem.kind != "sr":
+        n_val = int(validation_size)
+        # edge cases come first, so they stay in the training set (as many as fit); the validation cases
+        # are random cases drawn after them: edge cases that do not fit into a small training set are
+        # drawn too, but used nowhere (they would make the validation set easier than the training set)
+        n_edges = len(list(problem.edge_cases())) if getattr(problem, "edge_cases", None) else 0
+        surplus = max(0, n_edges - train_size)
+        try:
+            train, test = problem.generate(train_size + surplus + n_val, test_size, seed=seed)
+        except TypeError:   # generators without a seed
+            train, test = problem.generate(train_size + surplus + n_val, test_size)
+        X, y = [i for i, _ in train], [o for _, o in train]
+        start = train_size + surplus
+        return (X[:train_size], y[:train_size], X[start:], y[start:],
+                [i for i, _ in test], [o for _, o in test])
     train_X, train_y = make_training_set(problem, train_size, noise, outlier_share)
-    val_X = make_validation_set(problem, test_size)
-    return train_X, train_y, val_X, evaluate(problem.expression, val_X).tolist()
+    val_X, val_y = make_training_set(problem, int(validation_size), noise, outlier_share)
+    test_X = make_test_set(problem, test_size)
+    return train_X, train_y, val_X, val_y, test_X, evaluate(problem.expression, test_X).tolist()
+
+
+def make_data_from(problem, data, seed=None):
+    """make_data with the data settings as a dict (config.DATA_SETTING_KEYS)."""
+    return make_data(problem, int(data["training_set_size"]), int(data["test_set_size"]),
+                     float(data["noise_intensity"]), float(data["outlier_share"]),
+                     int(data["validation_set_size"]), float(data["validation_share"]), seed=seed)
 
 
 # Grids on which the best individual is drawn.
@@ -322,7 +410,7 @@ SURFACE_POINTS = 27
 
 
 def prediction_axis(problem, plot_margin=True):
-    lo, hi = problem.validation_domain
+    lo, hi = problem.test_domain
     if problem.inputs == 1:
         pad = 0.05 * (hi - lo) if plot_margin and problem.extrapolate else 0.0
         return np.linspace(lo - pad, hi + pad, CURVE_POINTS)
@@ -342,10 +430,10 @@ def prediction_points(problem, plot_margin=True):
 
 
 def value_range(problem, pad=0.08):
-    """Axis range of the target on the validation domain (for plot adjustment)."""
+    """Axis range of the target on the test domain (for plot adjustment)."""
     pts = prediction_points(problem)
     if problem.inputs == 1:
-        lo, hi = problem.validation_domain
+        lo, hi = problem.test_domain
         pts = pts[(pts[:, 0] >= lo) & (pts[:, 0] <= hi)]
     v = evaluate(problem.expression, pts)
     v = v[np.isfinite(v)]

@@ -24,7 +24,7 @@ GPExplore can be extended with small Python functions written directly in the ap
 
 ### Formula `f(x)` or `f(x, y)`
 
-A symbolic regression target, e.g. `x**3 - 2*x` or `sin(x) * cos(y)`, plus the input range. Training and validation points are drawn at random from that range; noise and outliers can be added in the Run tab.
+A symbolic regression target, e.g. `x**3 - 2*x` or `sin(x) * cos(y)`, plus the input range. Training and validation points are drawn at random from that range; noise and outliers can be added in the Run tab. The test points lie on a grid with noise-free targets.
 
 ### Python program (program synthesis)
 
@@ -86,7 +86,7 @@ def my_fitness(outputs: list, targets: list) -> float
 | `targets` | the wanted values on the same cases |
 
 - **Returns:** a number; lower is better. Infinite or NaN results count as infinitely bad.
-- **When:** for every individual on the training data, and on the validation data for the validation error.
+- **When:** for every individual on the training data, and on the validation and test data for the validation error (it chooses the best individual) and the test error (reported).
 - **Per-case errors:** lexicase selection and the case views use the absolute differences `|output − target|`. Linear scaling is not applied.
 
 ### Selection
@@ -228,7 +228,7 @@ def depth_schedule(state, params) -> dict
 | `subtree_method` | `"Full"`, `"Grow"`, `"Ramped Half-n-Half"`: how new subtrees of mutations are built |
 | `ephemeral_mode` | `"One constant"`, `"All constants"`: what the ephemeral mutation changes |
 | `double_tournament_order` | `"Fitness first"`, `"Size first"`: which tournament of double tournament comes first |
-| `downsampling` | `"None"`, `"Random"`, `"Informed"`: down-sampling for the selection methods without one of their own (all except the DS / IDS methods and ROIDS), also for custom selections |
+| `downsampling` | `"None"`, `"Random"`, `"Informed"`, `"ROIDS"`: down-sampling for the selection methods without one of their own (all except the DS / IDS methods and ROIDS), also for custom selections; `"ROIDS"` is informed down-sampling without the cases of highest error (outlier rate `outlier_rate`) |
 | `batch_order` | `"Shuffled"`, `"By difficulty"`: batch tournament with shuffled cases (BTSS) or cases sorted by difficulty, hardest first (BTS) |
 
 The variation settings act whenever their operator is used, also while an adaptive control switches between operators (e.g. `subtree_max_depth` counts as soon as `mutation_type` becomes `"Uniform (subtree)"` or `"Mixed"`).

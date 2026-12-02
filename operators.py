@@ -152,7 +152,7 @@ CHOICES = {"selection_method": "selection", "crossover_type": "crossover", "muta
 OPTIONS = {"subtree_method": ("Full", "Grow", "Ramped Half-n-Half"),
            "ephemeral_mode": ("One constant", "All constants"),
            "double_tournament_order": ("Fitness first", "Size first"),
-           "downsampling": ("None", "Random", "Informed"),
+           "downsampling": ("None", "Random", "Informed", "ROIDS"),
            "batch_order": ("Shuffled", "By difficulty")}
 SWITCHABLE = list(CHOICES) + list(OPTIONS)   # everything changed by name rather than by number
 # Earlier names of built-in choices (settings files, scripts and controllers written before the rename).
@@ -369,7 +369,8 @@ def smoke_test(kind, code, settings):
     if kind == "fitness" and s["problem"].kind != "sr":
         problem = problems.get(SR_TEST_PROBLEM)
         s["problem"] = problem
-        s["training_X"], s["training_y"], s["validation_X"], s["validation_y"] = problems.make_data(problem, 20, 20)
+        (s["training_X"], s["training_y"], s["validation_X"], s["validation_y"], s["test_X"],
+         s["test_y"]) = problems.make_data(problem, 20, 20, validation_size=10)
     run = gp.GPRun(s, headless=True)
     run._run()
     snap = run.snapshot()
@@ -403,7 +404,7 @@ FUNCTIONS = {area: {} for area in AREAS}   # area -> {name: code}
 ENABLED = {}                               # name -> switched on in the function set
 
 # names a custom function must not take (built-in functions, blocks, gates, inputs)
-RESERVED = {"add", "sub", "mul", "protectedDiv", "analyticQuotient", "neg", "sin", "cos", "x", "y", "e",
+RESERVED = {"add", "sub", "mul", "protectedDiv", "analyticQuotient", "neg", "sin", "cos", "iflte", "x", "y", "e",
             "AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR", "IF"}
 
 

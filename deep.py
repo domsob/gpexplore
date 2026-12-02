@@ -56,6 +56,11 @@ def outputs_of(values, failed):
 
 # ---- the numpy versions of fast.run_raw / fast.apply_raw (Python's float semantics) ----
 
+def _np_iflte(a, fa, b, fb, c, fc, d, fd):
+    f = fa | fb | fc | fd
+    return np.where(f, 0.0, np.where(a <= b, c, d)), f
+
+
 def _np_apply(op, a, fa, b=None, fb=None):
     with np.errstate(all="ignore"):
         if op == fast.NEG:
@@ -95,6 +100,9 @@ def _np_run(ops, vals, X):
         elif op in UNARY:
             a, fa = stack.pop()
             stack.append(_np_apply(op, a, fa))
+        elif op == fast.IFLTE:
+            args = [x for _ in range(4) for x in stack.pop()]
+            stack.append(_np_iflte(*args))
         else:
             a, fa = stack.pop()
             b, fb = stack.pop()
@@ -173,6 +181,9 @@ class DeepEvaluator:
         return _np_run(prog[0], prog[1], self.X[key])
 
     def apply(self, op, args):
+        if op == fast.IFLTE:
+            flat = [x for pair in args for x in pair]
+            return fast.apply_iflte(*flat) if self.numba else _np_iflte(*flat)
         if self.numba:
             if len(args) == 1:
                 (a, fa), = args

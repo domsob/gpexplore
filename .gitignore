@@ -1,3 +1,7 @@
 venv/
 __pycache__/
+.DS_Store
 settings.json
+custom_operators.json
+custom_problems.json
+custom_functions.json

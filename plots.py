@@ -145,38 +145,39 @@ def _clean(values):
     return arr
 
 
-def render_error_plot(snapshot, generations, adjust, size=DEFAULT_SIZE, holdout="validation", percent=False):
-    # holdout=None: no separate test set (Boolean problems use the full truth table)
-    """Error curves; with `percent` (program synthesis) the share of solved cases instead."""
+def render_error_plot(snapshot, generations, adjust, size=DEFAULT_SIZE, kind="sr"):
+    """Error curves (program synthesis: share of solved cases) of the best individual on the training,
+    validation and test data, and population averages on the training and validation data. The best
+    individual is the one with the best validation value so far; only it is evaluated on the test set
+    (its value on unseen data), so there is no population average on the test set. Boolean problems:
+    the full truth table, no separate validation and test data."""
+    percent = kind != "sr"
     with _lock, matplotlib.rc_context(_rc()):
         fig, ax = _figure(*size, MARGIN_LEFT_ERROR)
         n = snapshot.generation if snapshot else 0
         if n:
             xs = np.arange(1, n + 1)
+            best = style.GREEN if percent else style.ACCENT
             series = [
-                (f"Avg. {holdout}", snapshot.avg_validation, style.TEAL, "-", 1.6),
-                ("Avg. training", snapshot.avg_training, style.TEAL_SOFT, (0, (4, 2.5)), 1.4),
-                (f"Best {holdout}", snapshot.best_validation, style.ACCENT, "-", 1.8),
-                ("Best training", snapshot.best_training, style.ACCENT, (0, (1.5, 2)), 1.6),
+                ("Best: test", snapshot.best_test, best, "-", 1.9),
+                ("Best: validation", snapshot.best_validation, best, (0, (5, 2)), 1.4),
+                ("Best: training", snapshot.best_training, best, (0, (1.5, 2)), 1.6),
+                ("Avg.: validation", snapshot.avg_validation, style.TEAL, (0, (5, 2)), 1.4),
+                ("Avg.: training", snapshot.avg_training, style.TEAL_SOFT, (0, (1.5, 2)), 1.5),
             ]
-            if percent:
-                series = [
-                    ("Best test", snapshot.best_validation, style.GREEN, "-", 1.8),
-                    ("Best training", snapshot.best_training, style.GREEN, (0, (1.5, 2)), 1.6),
-                    ("Avg. test", snapshot.avg_validation, style.TEAL, "-", 1.4),
-                    ("Avg. training", snapshot.avg_training, style.TEAL_SOFT, (0, (4, 2.5)), 1.4),
-                ]
-                if holdout is None:
-                    series = [("Best program", snapshot.best_training, style.GREEN, "-", 1.8),
-                              ("Population avg.", snapshot.avg_training, style.TEAL, "-", 1.4)]
+            if kind == "logic":
+                series = [("Best program", snapshot.best_training, style.GREEN, "-", 1.8),
+                          ("Population avg.", snapshot.avg_training, style.TEAL, "-", 1.4)]
             for label, values, color, ls, lw in series:
+                if not values:
+                    continue
                 last = values[-1]
                 if percent:
                     value = f"{last:5.1f} %"
                 else:
                     value = f"{last:.4f}" if math.isfinite(last) else "inf"
-                ax.plot(xs, _clean(values), color=color, linestyle=ls, linewidth=lw,
-                        label=f"{label}  {value}")
+                ax.plot(xs[:len(values)], _clean(values), color=color, linestyle=ls, linewidth=lw,
+                        label=f"{label:<16} {value}")
             leg = ax.legend(loc="lower right" if percent else "upper right")
             for text in leg.get_texts():
                 text.set_color(style.INK)
@@ -185,7 +186,7 @@ def render_error_plot(snapshot, generations, adjust, size=DEFAULT_SIZE, holdout=
             if percent:
                 ax.set_ylim(-2, 102)
             elif adjust:
-                first = snapshot.avg_validation[0]
+                first = snapshot.avg_validation[0] if snapshot.avg_validation else math.inf
                 top = min(first, 15.0) if math.isfinite(first) else 15.0
                 ax.set_ylim(-0.04, top + 0.2)
         elif percent:
@@ -202,8 +203,9 @@ def render_error_plot(snapshot, generations, adjust, size=DEFAULT_SIZE, holdout=
 
 
 def render_fit_plot(snapshot, problem, train_X, train_y, adjust, size=DEFAULT_SIZE,
-                    view=DEFAULT_VIEW, scale=SCALE, test_size=0, test_y=None, draft=False):
-    """Best individual vs. training data: a curve for one input, a surface for two.
+                    view=DEFAULT_VIEW, scale=SCALE, test_size=0, test_y=None, draft=False, val_X=None, val_y=None):
+    """Best individual vs. training data (one input: also the validation points): a curve for one
+    input, a surface for two.
     `view` (elevation, azimuth), a lower `scale` and `draft` (a JPEG frame) are used while
     the 3D plot is dragged."""
     n_edge = problem.edge_count(len(train_y)) if problem.kind == "ps" else 0
@@ -229,6 +231,10 @@ def render_fit_plot(snapshot, problem, train_X, train_y, adjust, size=DEFAULT_SI
         if ds is not None:
             ax.scatter(xs[ds], ys[ds], s=30, facecolors=style.TEAL, edgecolors=_panel(),
                        linewidths=0.9, label="Current down-sample", zorder=4)
+        if val_X is not None and len(val_X) and val_X is not train_X:
+            ax.scatter([row[0] for row in val_X], np.asarray(val_y, dtype=float), s=18, marker="D",
+                       facecolors="none", edgecolors=style.TEAL_SOFT, linewidths=0.9, label="Validation points",
+                       zorder=2)
         out = _outliers(snapshot)
         if out is not None:
             ax.scatter(xs[out], ys[out], s=44, marker="x", color=style.OCHRE, linewidths=1.6,
@@ -241,7 +247,7 @@ def render_fit_plot(snapshot, problem, train_X, train_y, adjust, size=DEFAULT_SI
         legend_pos = "best"
         if adjust:
             ax.set_xticks(np.linspace(*problem.domain, 5))
-            ax.set_xlim(*problem.validation_domain)
+            ax.set_xlim(*problem.test_domain)
             if problem.limits is not None:
                 y_ticks, y_lim, legend_pos = problem.limits
                 ax.set_yticks(y_ticks)
@@ -536,7 +542,7 @@ def _render_predicted(snapshot, train_y, test_y, adjust, size):
                    label=f"training   R² {_r2(ys, snapshot.best_prediction[0]):.3f}")
         if len(yt):
             ax.scatter(yt, p_test, s=14, color=style.ACCENT, edgecolors="none", alpha=0.75, zorder=4,
-                       label=f"validation   R² {_r2(yt, snapshot.best_prediction[1]):.3f}")
+                       label=f"test   R² {_r2(yt, snapshot.best_prediction[1]):.3f}")
     else:
         ax.scatter(ys, ys, s=0)   # keeps the axes for the empty plot
     ax.set_xlim(lo, hi)
@@ -678,8 +684,8 @@ def _build_surface(snapshot, problem, train_X, train_y, adjust, size):
         handles.append(matplotlib.lines.Line2D([], [], linestyle="", marker="x", markersize=6,
                                                markeredgewidth=1.6, color=style.OCHRE, label="Excluded as outlier"))
 
-    ax.set_xlim(*problem.validation_domain)
-    ax.set_ylim(*problem.validation_domain)
+    ax.set_xlim(*problem.test_domain)
+    ax.set_ylim(*problem.test_domain)
     if adjust:
         ax.set_zlim(lo, hi)
     for setter in (ax.xaxis, ax.yaxis, ax.zaxis):
@@ -696,6 +702,7 @@ def _build_surface(snapshot, problem, train_X, train_y, adjust, size):
 
 DYNAMICS_VIEWS = {
     "fitness": "Fitness distribution",
+    "gap": "Generalization gap",
     "size": "Tree size & depth",
     "diversity": "Diversity",
     "selection": "Selection pressure",
@@ -722,11 +729,12 @@ PARAM_CHOICES = {"selection_method", "crossover_type", "mutation_type", "bloat_c
 MAX_PARAM_PANELS = 5
 
 
-def _stacked_axes(fig, n, size, left_margin=MARGIN_LEFT_FIT):
-    """n panels above each other with a shared x axis (instead of several y axes)."""
+def _stacked_axes(fig, n, size, left_margin=MARGIN_LEFT_FIT, top_extra=0):
+    """n panels above each other with a shared x axis (instead of several y axes); top_extra: pixels
+    kept free above them (e.g. for a note)."""
     width, height = max(int(size[0]), 240), max(int(size[1]), 180)
     left, right = left_margin / width, 1 - MARGIN_RIGHT / width
-    top, bottom = 1 - MARGIN_TOP / height, MARGIN_BOTTOM / height
+    top, bottom = 1 - (MARGIN_TOP + top_extra) / height, MARGIN_BOTTOM / height
     gap = 18 / height
     h = (top - bottom - gap * (n - 1)) / n
     axes = []
@@ -835,6 +843,8 @@ def render_dynamics(view, snapshot, generations, size=DEFAULT_SIZE, kind="sr"):
             return _render_size(dyn, xs, generations, size)
         if view == "params":
             return _render_params(dyn, xs, generations, size)
+        if view == "gap":
+            return _render_gap(snapshot, generations, size, kind)
         fig, ax = _figure(*size, MARGIN_LEFT_FIT)
         ax.set_xlim(1, max(generations, 2))
         ax.xaxis.set_major_locator(MaxNLocator(nbins=6, integer=True, min_n_ticks=2))
@@ -905,6 +915,59 @@ def render_dynamics(view, snapshot, generations, size=DEFAULT_SIZE, kind="sr"):
                 text.set_color(style.INK)
                 text.set_fontfamily("monospace")
         return _png(fig)
+
+
+GAP_NOTE = {"sr": "test error − training error", "ps": "% training cases solved − % test cases solved"}
+GAP_NOTE_SPACE = 14   # pixels above the panels for the note
+
+
+def _gap_axis(ax, kind):
+    """Zero line and tick labels of a generalization gap panel (percentage points for program synthesis)."""
+    ax.axhline(0.0, color=style.MUTED, linewidth=0.9, zorder=1)
+    ax.yaxis.set_major_formatter(FuncFormatter(
+        (lambda v, _: f"{v:+.0f} pp" if v else "0") if kind == "ps" else _short_number))
+
+
+def _no_gap(fig, generations):
+    ax = fig.axes[0] if fig.axes else fig.add_axes((0.1, 0.15, 0.85, 0.8))
+    ax.set_xlim(1, max(generations, 2))
+    ax.set_yticks([])
+    ax.text(0.5, 0.5, "No generalization gap: Boolean problems are trained\nand tested on the full truth table",
+            transform=ax.transAxes, ha="center", va="center", fontsize=10, color=style.INK)
+
+
+def _render_gap(snapshot, generations, size, kind):
+    """Generalization gap of the best individual (chosen on the validation set): test value − training
+    value. Only the best individual is evaluated on the test set, so there is no population gap.
+    > 0: worse on unseen data."""
+    import experiments
+    width, height = max(int(size[0]), 240), max(int(size[1]), 180)
+    fig = Figure(figsize=(width / 100, height / 100), dpi=100, facecolor=_panel())
+    if kind == "logic":
+        _stacked_axes(fig, 1, size)
+        _no_gap(fig, generations)
+        return _png(fig)
+    axes = _stacked_axes(fig, 1, size, top_extra=GAP_NOTE_SPACE)
+    n = snapshot.generation if snapshot is not None else 0
+    xs = np.arange(1, n + 1)
+    panels = [("best", snapshot.best_training if n else [], snapshot.best_test if n else [], style.ACCENT)]
+    for ax, (name, train, test, color) in zip(axes, panels):
+        gap = np.array(experiments.generalization_gap(list(train), list(test), kind), dtype=float)
+        if len(gap):
+            last = gap[-1]
+            value = "–" if not np.isfinite(last) else (f"{last:+.1f} pp" if kind == "ps" else f"{last:+.4g}")
+            ax.fill_between(xs[:len(gap)], 0, gap, where=np.isfinite(gap), color=color, alpha=0.12, linewidth=0)
+            ax.plot(xs[:len(gap)], gap, color=color, linewidth=1.8, label=f"{name}  {value}")
+            leg = _style_legend(ax, "upper left")
+            for text in leg.get_texts():
+                text.set_fontfamily("monospace")
+        _gap_axis(ax, kind)
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=4))
+        ax.set_ylabel(name, labelpad=2)
+    axes[0].set_xlim(1, max(generations, 2))
+    axes[0].set_title(GAP_NOTE[kind] + "   (> 0: worse on unseen data)", fontsize=7.5, color=style.MUTED,
+                      loc="left", pad=3)
+    return _png(fig)
 
 
 def _render_size(dyn, xs, generations, size):
@@ -1103,6 +1166,7 @@ def render_experiment_convergence(groups, labels, kind, generations, size=DEFAUL
 # Two quantities of one view get two stacked panels, never two y-axes.
 EXPERIMENT_DYNAMICS = {
     "fitness": [("best_training", "best"), ("fitness_median", "pop. median")],
+    "gap": [("gap_best", "best")],
     "size": [("size_median", "nodes"), ("depth_median", "depth")],
     "diversity": [("genotypic_diversity", "genotypic"), ("phenotypic_diversity", "phenotypic")],
     "selection": [("selected_at_least_once", "selected"), ("most_selected_share", "top parent")],
@@ -1110,6 +1174,7 @@ EXPERIMENT_DYNAMICS = {
 }
 EXPERIMENT_DYNAMICS_TITLES = {
     "fitness": "Fitness: best and population median",
+    "gap": "Generalization gap of the best individual",
     "size": "Tree size & depth (population median)",
     "diversity": "Diversity: genotypic and phenotypic",
     "selection": "Selection: selected at least once, top parent",
@@ -1126,6 +1191,10 @@ def render_experiment_dynamics(view, groups, labels, kind, generations, size=DEF
             return _render_experiment_blocks(groups, labels, size)
         width, height = max(int(size[0]), 240), max(int(size[1]), 180)
         fig = Figure(figsize=(width / 100, height / 100), dpi=100, facecolor=_panel())
+        if view == "gap" and kind == "logic":
+            _stacked_axes(fig, 1, size)
+            _no_gap(fig, generations)
+            return _png(fig)
         if view == "params":   # the parameters some run changed, one panel each
             keys = []
             for key in PARAM_LABELS:
@@ -1144,7 +1213,8 @@ def render_experiment_dynamics(view, groups, labels, kind, generations, size=DEF
         else:
             panels = EXPERIMENT_DYNAMICS[view]
         choice_panel = view == "params" and any(name in PARAM_CHOICES for _, name in panels)
-        axes = _stacked_axes(fig, len(panels), size, CHOICE_MARGIN if choice_panel else MARGIN_LEFT_FIT)
+        axes = _stacked_axes(fig, len(panels), size, CHOICE_MARGIN if choice_panel else MARGIN_LEFT_FIT,
+                             top_extra=GAP_NOTE_SPACE if view == "gap" else 0)
         ax1 = axes[0]
         percent = view in ("diversity", "selection", "variation") or (view == "fitness" and kind != "sr")
         log = view == "fitness" and kind == "sr"
@@ -1184,6 +1254,11 @@ def render_experiment_dynamics(view, groups, labels, kind, generations, size=DEF
             if view == "params":
                 _param_axis(ax, name)
                 continue
+            if view == "gap":
+                _gap_axis(ax, kind)
+                ax.yaxis.set_major_locator(MaxNLocator(nbins=4))
+                ax.set_ylabel(name, labelpad=2)
+                continue
             if log:
                 _floor_axis(ax, values)
             elif percent:
@@ -1195,6 +1270,107 @@ def render_experiment_dynamics(view, groups, labels, kind, generations, size=DEF
         if ax1.get_legend_handles_labels()[0]:
             _style_legend(ax1, "lower right" if view == "fitness" and kind != "sr" else "best")
         ax1.set_xlim(1, max(generations, 2))
+        if view == "gap":
+            ax1.set_title(GAP_NOTE[kind] + "   (> 0: worse on unseen data)", fontsize=7.5, color=style.MUTED,
+                          loc="left", pad=3)
+        return _png(fig)
+
+
+# --------------------------------------------------------------------------
+# Critical difference diagram (Demšar 2006)
+# --------------------------------------------------------------------------
+
+CD_TITLE = "Critical difference diagram (mean ranks)"
+
+
+def _cliques(order, ranks, cd):
+    """Maximal groups (positions in `order`, sorted by rank) whose ranks differ by less than the CD:
+    configurations without significant difference, drawn as one bar."""
+    found = []
+    for i in range(len(order)):
+        j = i
+        while j + 1 < len(order) and ranks[order[j + 1]] - ranks[order[i]] < cd:
+            j += 1
+        if j > i and not any(a <= i and j <= b for a, b in found):
+            found.append((i, j))
+    return found
+
+
+def render_critical_difference(ranks, size=DEFAULT_SIZE):
+    """Mean rank of every configuration on an axis (1 = best, left), the critical difference (Nemenyi,
+    α = 0.05) as a bar, and thick bars joining configurations whose ranks differ by less than the CD
+    (no significant difference). ranks: experiments.Ranks."""
+    with _lock, matplotlib.rc_context(_rc()):
+        width, height = max(int(size[0]), 240), max(int(size[1]), 180)
+        fig = Figure(figsize=(width / 100, height / 100), dpi=100, facecolor=_panel())
+        ax = fig.add_axes((0, 0, 1, 1))
+        ax.set_axis_off()
+        ax.set_xlim(0, 1)
+        k = len(ranks.labels)
+        usable = k >= 2 and ranks.blocks > 0 and all(math.isfinite(r) for r in ranks.mean_ranks)
+        if not usable:
+            ax.set_ylim(0, 1)
+            what = ("Needs at least two configurations" if k < 2 else
+                    "Needs runs with the same seed in every configuration" if ranks.block_name == "runs" else
+                    "Needs finished runs of every configuration on at least one problem")
+            ax.text(0.5, 0.5, what, ha="center", va="center", fontsize=10, color=style.INK)
+            return _png(fig)
+        r = ranks.mean_ranks
+        order = sorted(range(k), key=lambda i: r[i])
+        cliques = _cliques(order, r, ranks.cd)
+        half = (k + 1) // 2
+        rows = max(half, k - half)
+        # vertical layout in "rows" (top to bottom): CD bar, axis, clique bars, label rows, note
+        unit = 1.0 / (3.2 + 0.32 * len(cliques) + rows + 1.4)
+        y_cd, y_axis = 1 - 0.9 * unit, 1 - 2.2 * unit
+        y_clique0 = y_axis - 0.75 * unit
+        y_label0 = y_clique0 - 0.32 * unit * len(cliques) - 0.55 * unit
+        px = 1.0 / width
+        side = min(0.34, max(0.2, 190 * px))
+        x0, x1 = side, 1 - side
+
+        def x_of(rank):
+            return x0 + (rank - 1) / (k - 1) * (x1 - x0)
+
+        ink, muted = style.INK, style.MUTED
+        ax.plot([x0, x1], [y_axis, y_axis], color=ink, linewidth=1.1)
+        for t in range(1, k + 1):
+            ax.plot([x_of(t), x_of(t)], [y_axis, y_axis + 0.22 * unit], color=ink, linewidth=1.0)
+            ax.text(x_of(t), y_axis + 0.32 * unit, str(t), ha="center", va="bottom", fontsize=8, color=ink)
+        for t in range(1, k):   # half steps
+            ax.plot([x_of(t + 0.5)] * 2, [y_axis, y_axis + 0.12 * unit], color=ink, linewidth=0.8)
+        ax.text(x0 - 6 * px, y_axis, "better", ha="right", va="center", fontsize=7.5, color=muted)
+        ax.text(x1 + 6 * px, y_axis, "worse", ha="left", va="center", fontsize=7.5, color=muted)
+        cd_end = min(x1, x_of(1 + ranks.cd))
+        ax.plot([x0, cd_end], [y_cd, y_cd], color=style.ACCENT, linewidth=1.6)
+        for xv in (x0, cd_end):
+            ax.plot([xv, xv], [y_cd - 0.12 * unit, y_cd + 0.12 * unit], color=style.ACCENT, linewidth=1.2)
+        ax.text(cd_end + 6 * px, y_cd, f"CD = {ranks.cd:.2f}" + ("  (wider than the axis)" if x_of(1 + ranks.cd) > x1
+                                                                  else ""),
+                ha="left", va="center", fontsize=8, color=style.ACCENT)
+        for c, (a, b) in enumerate(cliques):
+            y = y_clique0 - 0.32 * unit * c
+            ax.plot([x_of(r[order[a]]) - 4 * px, x_of(r[order[b]]) + 4 * px], [y, y], color=ink, linewidth=3.2,
+                    solid_capstyle="round", zorder=4)
+        for pos, i in enumerate(order):
+            left = pos < half
+            row = pos if left else k - 1 - pos
+            y = y_label0 - row * unit
+            xr = x_of(r[i])
+            color = style.CATEGORICAL[i % len(style.CATEGORICAL)]
+            edge = x0 - 14 * px if left else x1 + 14 * px
+            ax.plot([xr, xr, edge], [y_axis, y, y], color=color, linewidth=1.3, zorder=3)
+            ax.scatter([xr], [y_axis], s=16, color=color, zorder=5, linewidths=0)
+            label = f"{_short_label(ranks.labels[i], 22)}  {r[i]:.2f}" if left else \
+                f"{r[i]:.2f}  {_short_label(ranks.labels[i], 22)}"
+            ax.text(edge + (-4 * px if left else 4 * px), y, label, ha="right" if left else "left", va="center",
+                    fontsize=8, color=ink)
+        p = ranks.p
+        p_txt = "< 0.001" if p < 0.001 else f"= {p:.3f}"
+        note = (f"Friedman test over {ranks.blocks} {ranks.block_name}: χ² = {ranks.chi2:.2f}, p {p_txt}.  "
+                f"Bars: no significant difference (Nemenyi, α = 0.05).")
+        ax.text(8 * px, 0.45 * unit, note, ha="left", va="center", fontsize=7.2, color=muted)
+        ax.set_ylim(0, 1)
         return _png(fig)
 
 
@@ -1234,6 +1410,9 @@ def _render_experiment_blocks(groups, labels, size):
 EXPERIMENT_CAPTIONS = {
     "fitness": "Top: training value of the best individual, bottom: median of the population. Per run one value "
                "per generation; line: median over the runs, band: IQR over the runs.",
+    "gap": "Generalization gap of the best individual (chosen on the validation set; only it is evaluated on the "
+           "test set): regression test error − training error, program synthesis % training − % test cases solved; "
+           "> 0: worse on unseen data. Line: median over the runs, band: IQR over the runs.",
     "size": "Median number of nodes (top) and median depth (bottom) of the trees in the population; line: median "
             "over the runs, band: IQR over the runs.",
     "diversity": "Share of different trees (genotypic, top) and of different error vectors (phenotypic, bottom) "
@@ -1274,6 +1453,10 @@ def _report_plots(kind, groups, labels, generations):
     out.append((f"Median {metric} over the generations",
                 f"Best individual of each run; line: median over the runs, band: IQR over the runs; {better}.",
                 render_experiment_convergence(groups, labels, kind, generations, REPORT_PLOT)))
+    out.append((CD_TITLE, "Configurations ranked within each group of runs with the same seed (1 = best final "
+                          "value), mean rank over the runs. Configurations joined by a bar do not differ "
+                          "significantly (Nemenyi test, α = 0.05; CD: critical difference); Friedman test below.",
+                render_critical_difference(experiments.rank_analysis(groups, labels, kind), REPORT_PLOT)))
     for view in DYNAMICS_VIEWS:
         out.append((EXPERIMENT_DYNAMICS_TITLES[view], EXPERIMENT_CAPTIONS[view],
                     render_experiment_dynamics(view, groups, labels, kind, generations, REPORT_PLOT)))
@@ -1283,15 +1466,33 @@ def _report_plots(kind, groups, labels, generations):
     return out
 
 
+def report_ranks_section(sets, labels):
+    """Report section with the critical difference diagram over all problems (None for one problem).
+    sets: list of (problem name, kind, groups)."""
+    import experiments
+    if len(sets) < 2:
+        return None
+    with print_style():
+        png = render_critical_difference(experiments.rank_analysis_problems(sets, labels), REPORT_PLOT)
+    return ("All problems", f"{len(sets)} problems  ·  configurations: " + ", ".join(labels),
+            [(CD_TITLE + " over the problems",
+              "Per problem the configurations are ranked by their median final value (1 = best); mean rank over "
+              "the problems. Configurations joined by a bar do not differ significantly (Nemenyi test, α = 0.05; "
+              "CD: critical difference); Friedman test below.", png)])
+
+
 ZIP_PLOT = (800, 480)   # pixels at 100 dpi, i.e. 8 x 4.8 inches
 
 
-def experiment_plots_zip(sets, labels, generations):
+def experiment_plots_zip(sets, labels, generations, bibtex=None):
     """ZIP with every experiment plot of every problem as PNG (300 dpi) and PDF (vector), white
-    background as in the report. sets: list of (problem name, kind, groups)."""
+    background as in the report. sets: list of (problem name, kind, groups). bibtex: the text of
+    references.bib (the references of the methods used), added to the ZIP."""
     import re
     import zipfile
-    views = [("final", None), ("convergence", None)] + [(v, v) for v in DYNAMICS_VIEWS] + [("runtime", None)]
+    import experiments
+    views = ([("final", None), ("convergence", None), ("critical_difference", None)] + [(v, v) for v in DYNAMICS_VIEWS]
+             + [("runtime", None)])
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, kind, groups in sets:
@@ -1305,17 +1506,30 @@ def experiment_plots_zip(sets, labels, generations):
                             data = render_experiment_convergence(groups, labels, kind, generations, ZIP_PLOT)
                         elif key == "runtime":
                             data = render_experiment_runtime(groups, labels, ZIP_PLOT)
+                        elif key == "critical_difference":
+                            data = render_critical_difference(experiments.rank_analysis(groups, labels, kind),
+                                                              ZIP_PLOT)
                         else:
                             data = render_experiment_dynamics(view, groups, labels, kind, generations, ZIP_PLOT)
                     zf.writestr(f"{folder}/{k:02d}_{key}.{fmt}", data)
+        if len(sets) > 1:   # ranks over the problems
+            ranks = experiments.rank_analysis_problems(sets, labels)
+            for fmt in ("png", "pdf"):
+                with print_style(scale=3), output_format(fmt):
+                    data = render_critical_difference(ranks, ZIP_PLOT)
+                zf.writestr(f"all_problems/critical_difference.{fmt}", data)
+        if bibtex:
+            zf.writestr("references.bib", bibtex)
     return buf.getvalue()
 
 
-def render_experiment_report(overview, sections):
-    """PDF: overview page(s), then per problem its plots, four per page.
+def render_experiment_report(overview, sections, references=None):
+    """PDF: overview page(s), then per problem its plots, four per page, and at the end the
+    references of the methods used.
 
     overview: list of (style, text[, color]) lines, style in h1, h2, text, mono, swatch
-    sections: list of (heading, subheading, [(title, caption, png), ...])"""
+    sections: list of (heading, subheading, [(title, caption, png), ...])
+    references: list of (group, [reference text, ...])"""
     import textwrap
     import matplotlib.image as mpimg
     from matplotlib.backends.backend_pdf import PdfPages
@@ -1369,6 +1583,30 @@ def render_experiment_report(overview, sections):
                     ax.imshow(img, interpolation="none")   # embedded as is: no resampling
                     ax.set_axis_off()
                 pdf.savefig(fig)
+
+        if references:
+            fig, y = page(), 0.93
+            fig.text(0.05, y, "References", fontsize=18, fontweight="bold", color=style.INK, va="top")
+            y -= 0.06
+            number = 0
+            for group, items in references:
+                if y - 0.07 < 0.05:
+                    pdf.savefig(fig)
+                    fig, y = page(), 0.93
+                y -= 0.01
+                fig.text(0.05, y, group, fontsize=11.5, fontweight="bold", color=style.INK, va="top")
+                y -= 0.04
+                for item in items:
+                    number += 1
+                    lines = textwrap.wrap(item, 150, break_long_words=False, break_on_hyphens=False)
+                    height = 0.024 * len(lines) + 0.01
+                    if y - height < 0.05:
+                        pdf.savefig(fig)
+                        fig, y = page(), 0.93
+                    fig.text(0.05, y, f"[{number}]", fontsize=8.5, color=style.INK, va="top")
+                    fig.text(0.085, y, "\n".join(lines), fontsize=8.5, color=style.INK, va="top", linespacing=1.45)
+                    y -= height
+            pdf.savefig(fig)
     return buf.getvalue()
 
 
@@ -1475,7 +1713,7 @@ def render_ancestry(nodes, root, kind="sr"):
 
 
 SYMBOLS = {"add": "+", "sub": "−", "mul": "×", "protectedDiv": "÷", "analyticQuotient": "aq",
-           "neg": "neg", "sin": "sin", "cos": "cos"}
+           "neg": "neg", "sin": "sin", "cos": "cos", "iflte": "if≤"}
 TREE_DX, TREE_DY, TREE_PAD = 0.62, 0.6, 0.45   # inches between leaves / levels, border
 MAX_TREE_INCHES = 60
 

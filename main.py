@@ -2,6 +2,7 @@ import asyncio
 import math
 import multiprocessing
 import os
+import re
 import time
 import warnings
 from concurrent.futures import ProcessPoolExecutor
@@ -17,6 +18,7 @@ import fast
 import gp
 import plots
 import problems
+import references
 import style as S
 import surface_workers
 import operators
@@ -35,6 +37,8 @@ FUNCTION_ROWS = [
     ("neg(a)", "Function", "Negates the value of a.", "neg_func"),
     ("sin(a)", "Function", "Sine of a.", "sin_func"),
     ("cos(a)", "Function", "Cosine of a.", "cos_func"),
+    ("iflte(a, b, c, d)", "Function", "Returns c if a ≤ b, otherwise d (Koza's IFLTE). Lets trees "
+     "switch between pieces, e.g. for piecewise functions.", "iflte_func"),
     ("ERC Int [-1, 1]", "Terminal", "Ephemeral random constant of type integer from the interval [-1, 1].", "int101_erc"),
 ]
 FUNCTION_FLAGS = [row[3] for row in FUNCTION_ROWS if row[1] == "Function"]
@@ -124,7 +128,8 @@ def side_by_side(left, right, expand=None, height=None):
 # real limits (None = open); probabilities and rates stay in [0, 1].
 HARD_LIMITS = {
     "training_set_size": (1, None), "noise_intensity": (0.0, None), "outlier_share": (0.0, 1.0),
-    "validation_set_size": (1, None), "generations": (1, None), "population_size": (1, None),
+    "validation_set_size": (1, None), "validation_share": (0.01, 0.95), "test_set_size": (1, None),
+    "generations": (1, None), "population_size": (1, None),
     "crossover_probability": (0.0, 1.0), "mutation_probability": (0.0, 1.0), "tourn_size": (1, None),
     "parsimony_size": (1.0, 2.0), "lexicase_epsilon": (0.0, None),
     "ds_rate": (0.0, 1.0), "parent_sampling_rate": (0.0, 1.0), "distance_interval": (1, None),
@@ -134,6 +139,51 @@ HARD_LIMITS = {
     "inner_node_probability": (0.0, 1.0), "subtree_min_depth": (0, 90), "subtree_max_depth": (0, 90),
     "exp_runs": (2, None), "exp_workers": (1, None),
 }
+
+
+def inactive_parameters(v, sr=True, ps=False):
+    """Parameters without effect under the settings `v` (a dict with selection_method, downsampling,
+    crossover_type, mutation_type, bloat_control, parameter_control). Their inputs are greyed out, in the
+    Additional Parameters tab as in the configuration editor. With an adaptive control every operator
+    parameter counts (it may switch the operators during the run). sr: a regression problem, ps: a program
+    synthesis problem."""
+    off = set() if sr else {"fitness_function", "erc_lo", "erc_hi"}
+    if not ps:
+        off.add("synthesis_fitness")
+    if v.get("parameter_control", "None") != "None":
+        return off
+    method = v.get("selection_method")
+    if method not in ("Tournament", "Double tournament", "ROIDS", "Batch Tournament"):
+        off.add("tourn_size")
+    if method not in ("Batch Tournament", "Batch Lexicase"):
+        off.add("case_batch_size")
+    if method != "Batch Tournament":
+        off.add("batch_order")
+    if method != "Double tournament":
+        off |= {"parsimony_size", "double_tournament_order"}
+    if method != "Fixed Epsilon-Lexicase":
+        off.add("lexicase_epsilon")
+    own = method in gp.DOWNSAMPLED_METHODS          # methods with a down-sampling of their own
+    can = not own and method != "Random"            # the others may use the down-sampling setting
+    extra = can and v.get("downsampling") != "None"
+    if not can:
+        off.add("downsampling")
+    if not (own or extra):
+        off.add("ds_rate")
+    if not (method in gp.INFORMED_METHODS or (extra and v.get("downsampling") in ("Informed", "ROIDS"))):
+        off |= {"parent_sampling_rate", "distance_interval"}
+    if not (method == "ROIDS" or (extra and v.get("downsampling") == "ROIDS")):
+        off.add("outlier_rate")
+    mutation = v.get("mutation_type")
+    if v.get("crossover_type") != "Leaf-biased":
+        off.add("inner_node_probability")
+    if not (mutation in ("Uniform (subtree)", "Mixed") or mutation not in operators.BUILTIN["mutation"]):
+        off |= {"subtree_min_depth", "subtree_max_depth", "subtree_method"}
+    if mutation not in ("Ephemeral constants", "Mixed"):
+        off.add("ephemeral_mode")
+    if v.get("bloat_control") != "Depth + size limit":
+        off.add("max_tree_size")
+    return off
 
 
 class ParamSlider:
@@ -306,6 +356,78 @@ class ParamSlider:
 
 
 # --------------------------------------------------------------------------
+# Screen size (the window must fit the screen it opens on)
+# --------------------------------------------------------------------------
+
+def screen_under_mouse():
+    """(width, height) in points of the usable area of the screen under the mouse cursor, where the
+    window opens; None if unknown. A window larger than its screen gets maximized by macOS while it
+    is still hidden, and the Flet window then closes at once (the app ends without a message)."""
+    import ctypes
+    import ctypes.util
+    import sys
+    try:
+        if sys.platform == "darwin":
+            cg = ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+
+            class CGPoint(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+            class CGRect(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double),
+                            ("w", ctypes.c_double), ("h", ctypes.c_double)]
+
+            cg.CGEventCreate.restype = ctypes.c_void_p
+            cg.CGEventCreate.argtypes = [ctypes.c_void_p]
+            cg.CGEventGetLocation.restype = CGPoint
+            cg.CGEventGetLocation.argtypes = [ctypes.c_void_p]
+            cg.CGGetActiveDisplayList.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+                                                  ctypes.POINTER(ctypes.c_uint32)]
+            cg.CGDisplayBounds.restype = CGRect
+            cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+            cf = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+            event = cg.CGEventCreate(None)
+            mouse = cg.CGEventGetLocation(event)
+            if event:
+                cf.CFRelease(event)
+            ids, count = (ctypes.c_uint32 * 16)(), ctypes.c_uint32(0)
+            if cg.CGGetActiveDisplayList(16, ids, ctypes.byref(count)) != 0 or not count.value:
+                return None
+            bounds = [cg.CGDisplayBounds(ids[i]) for i in range(count.value)]
+            here = [b for b in bounds if b.x <= mouse.x < b.x + b.w and b.y <= mouse.y < b.y + b.h]
+            b = here[0] if here else min(bounds, key=lambda r: r.w * r.h)
+            return b.w - 40, b.h - 110   # menu bar and Dock
+        if sys.platform == "win32":
+            user32 = ctypes.windll.user32
+
+            class RECT(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", RECT), ("rcWork", RECT),
+                            ("dwFlags", ctypes.c_ulong)]
+
+            class POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+            point = POINT()
+            user32.GetCursorPos(ctypes.byref(point))
+            user32.MonitorFromPoint.restype = ctypes.c_void_p
+            monitor = user32.MonitorFromPoint(point, 2)   # MONITOR_DEFAULTTONEAREST
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(MONITORINFO)
+            if not user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info)):
+                return None
+            work = info.rcWork
+            return work.right - work.left - 20, work.bottom - work.top - 40   # window frame
+    except Exception:
+        return None
+    return None
+
+
+# --------------------------------------------------------------------------
 # App
 # --------------------------------------------------------------------------
 
@@ -350,11 +472,19 @@ async def main(page: ft.Page):
         tooltip_theme=ft.TooltipTheme(text_style=ft.TextStyle(size=11, color=S.PANEL),
                                       decoration=ft.BoxDecoration(bgcolor=S.INK, border_radius=3)),
     )
-    page.window.min_width = 1100
-    page.window.min_height = 720
-    # size of the last session (its normal size, also when it ended maximized or in full screen)
-    page.window.width = max(page.window.min_width, config.window_width)
-    page.window.height = max(page.window.min_height, config.window_height)
+    # size of the last session (its normal size, also when it ended maximized or in full screen),
+    # but never larger than the screen it opens on: e.g. the size of a large external monitor does
+    # not fit a laptop screen (macOS would maximize the hidden window and the Flet window closes)
+    min_w, min_h = 1100, 720
+    width, height = config.window_width, config.window_height
+    screen = None if page.web else screen_under_mouse()
+    if screen:
+        min_w, min_h = min(min_w, int(screen[0])), min(min_h, int(screen[1]))
+        width, height = min(width, int(screen[0])), min(height, int(screen[1]))
+    page.window.min_width = min_w
+    page.window.min_height = min_h
+    page.window.width = max(min_w, width)
+    page.window.height = max(min_h, height)
     page.window.bgcolor = S.PAPER
     page.window.icon = "icon.ico"   # title bar and taskbar (Windows only; from assets/)
     # The client starts hidden (AppView.FLET_APP_HIDDEN); mirror that here so
@@ -373,9 +503,9 @@ async def main(page: ft.Page):
         return problems.get(config.target_function)
 
     def regenerate_data():
-        config.training_X, config.training_y, config.validation_X, config.validation_y = problems.make_data(
-            current_problem(), config.training_set_size, config.validation_set_size,
-            config.noise_intensity, config.outlier_share)
+        """New training, validation and test data from the data settings (problems.make_data)."""
+        (config.training_X, config.training_y, config.validation_X, config.validation_y, config.test_X,
+         config.test_y) = problems.make_data_from(current_problem(), config.data_settings())
 
     regenerate_data()
 
@@ -388,14 +518,11 @@ async def main(page: ft.Page):
                         filter_quality=ft.FilterQuality.HIGH, expand=True)
 
     error_img = plot_image(plots.render_error_plot(None, config.generations, config.plot_adjust,
-                                                   percent=current_problem().kind != "sr"))
+                                                   kind=current_problem().kind))
     fit_img = plot_image(plots.render_fit_plot(None, current_problem(), config.training_X, config.training_y,
-                                               config.plot_adjust, test_size=len(config.validation_y),
-                                               test_y=config.validation_y))
-
-    def holdout_name(settings):
-        kind = settings["problem"].kind
-        return {"sr": "validation", "ps": "test"}.get(kind)   # Boolean: full truth table, no test set
+                                               config.plot_adjust, test_size=len(config.test_y),
+                                               test_y=config.test_y, val_X=config.validation_X,
+                                               val_y=config.validation_y))
 
     def show(problem, v):
         """Value as shown to the user: 1/0 for Boolean problems, Python repr otherwise."""
@@ -415,11 +542,11 @@ async def main(page: ft.Page):
             return plots.render_dynamics(card_view[which], snap, settings["generations"], size, problem.kind)
         if which == "error":
             return plots.render_error_plot(snap, settings["generations"], config.plot_adjust, size,
-                                           holdout=holdout_name(settings), percent=problem.kind != "sr")
+                                           kind=problem.kind)
         return plots.render_fit_plot(snap, problem, settings["training_X"], settings["training_y"],
                                      config.plot_adjust, size, angles or view["angles"],
-                                     scale or plots.SCALE, len(settings["validation_y"]), settings["validation_y"],
-                                     draft=draft)
+                                     scale or plots.SCALE, len(settings["test_y"]), settings["test_y"],
+                                     draft=draft, val_X=settings["validation_X"], val_y=settings["validation_y"])
     render_state = {"dirty": False, "busy": False}
     resize_timer = {"handle": None}
 
@@ -676,14 +803,16 @@ async def main(page: ft.Page):
         regenerate_data()
         await refresh_plots()
 
-    async def on_validation_commit():
+    async def on_test_commit():
         problem = current_problem()
         if problem.kind == "ps":
             regenerate_data()   # test cases are drawn together with the training cases
             await refresh_plots()
         else:
-            config.validation_X = problems.make_validation_set(problem, config.validation_set_size)
-            config.validation_y = problems.evaluate(problem.expression, config.validation_X).tolist()
+            config.test_X = problems.make_test_set(problem, config.test_set_size)
+            config.test_y = problems.evaluate(problem.expression, config.test_X).tolist()
+
+    val_info = ft.Text("", size=12, color=S.MUTED, visible=False)
 
     async def on_generations_commit():
         await refresh_plots()
@@ -691,7 +820,21 @@ async def main(page: ft.Page):
     s_train = ParamSlider("Training set size", "training_set_size", 1, 500, lambda v: f"{int(v)}", on_commit=on_training_commit)
     s_noise = ParamSlider("Training noise", "noise_intensity", 0.0, 1.0, lambda v: f"{v:.2f}", divisions=100, on_commit=on_training_commit)
     s_outl = ParamSlider("Training outliers", "outlier_share", 0.0, 0.2, lambda v: f"{v:.2f}", divisions=20, on_commit=on_training_commit)
-    s_val = ParamSlider("Validation set size", "validation_set_size", 1, 2000, lambda v: f"{int(v)}", on_commit=on_validation_commit)
+    s_val = ParamSlider("Validation set size", "validation_set_size", 1, 500, lambda v: f"{int(v)}",
+                        on_commit=on_training_commit)
+    s_val_share = ParamSlider("Validation set (share of the training rows)", "validation_share", 0.05, 0.5,
+                              lambda v: f"{100 * v:.0f} %", divisions=45, on_commit=on_training_commit)
+    s_test = ParamSlider("Test set size", "test_set_size", 1, 2000, lambda v: f"{int(v)}", on_commit=on_test_commit)
+
+    def sync_validation_controls():
+        """The validation set depends on where the data come from: synthetic benchmarks generate it (its
+        size), imported data sets hold out a share of their training rows, Boolean problems use the full
+        truth table for everything."""
+        source = problems.validation_source(current_problem())
+        s_val.control.visible = source == "generated"
+        s_val_share.control.visible = source == "split"
+        val_info.visible = source == "table"
+        val_info.value = "Validation and test set: the full truth table (as the training set)."
     s_gens = ParamSlider("Generations", "generations", 1, 500, lambda v: f"{int(v)}", on_commit=on_generations_commit)
     s_pop = ParamSlider("Population size", "population_size", 1, 500, lambda v: f"{int(v)}")
     s_cx = ParamSlider("Crossover probability", "crossover_probability", 0.0, 1.0, lambda v: f"{v:.2f}", divisions=100)
@@ -725,16 +868,35 @@ async def main(page: ft.Page):
             setattr(config, flag, flag in flags)
             logic_switches[flag].value = flag in flags
 
+    size_memory = {}   # data sizes last used: on synthetic regression ("sr") and per program synthesis problem
+
+    def size_slot(problem):
+        """Where the data sizes of a problem are remembered (None: the problem fixes them itself)."""
+        if problem.kind == "logic" or getattr(problem, "dataset", False):
+            return None
+        return "sr" if problem.kind == "sr" else problem.expression
+
     async def select_problem(expression):
         if run is not None and not run_state["locked"]:
             await reset()   # the finished run belongs to the previous problem
+        old_slot = size_slot(current_problem())
+        if old_slot is not None:   # back on this kind of problem, its sizes are restored
+            size_memory[old_slot] = {"training_set_size": config.training_set_size,
+                                     "validation_set_size": config.validation_set_size,
+                                     "test_set_size": config.test_set_size}
         config.target_function = expression
         target_dropdown.value = expression
         problem = current_problem()
         messages = []
-        if problem.kind == "ps":
+        sizes = size_memory.get(size_slot(problem))
+        if sizes is not None:
+            s_train.set(sizes["training_set_size"])
+            s_val.set(sizes["validation_set_size"])
+            s_test.set(sizes["test_set_size"])
+        elif problem.kind == "ps":   # the problem's own sizes (they can be changed)
             s_train.set(problem.train_size)
-            s_val.set(problem.test_size)
+            s_test.set(problem.test_size)
+        if problem.kind == "ps":
             if not all(getattr(config, f) for f in synthesis.GROUP_FLAGS):
                 set_ps_blocks(True)
                 ps_state["auto"] = True
@@ -745,7 +907,7 @@ async def main(page: ft.Page):
             messages.append("Program synthesis building blocks disabled")
         if getattr(problem, "dataset", False) and problem.kind == "sr":
             s_train.set(problem.train_size)   # fixed split of the data set
-            s_val.set(problem.test_size)
+            s_test.set(problem.test_size)
         if problem.kind == "logic":
             s_train.set(problem.train_size)   # the full truth table
             if [f for f in synthesis.GATE_FLAGS if getattr(config, f)] != list(problem.gates):
@@ -761,6 +923,7 @@ async def main(page: ft.Page):
             toast("  ·  ".join(messages), seconds=4)
         regenerate_data()
         sync_problem_views()
+        sync_advanced_controls()   # fitness functions and constants depend on the kind of problem
         await refresh_plots()
         page.update()
 
@@ -947,7 +1110,7 @@ async def main(page: ft.Page):
         share_text = mono("30 %", size=12.5)
         share_slider = ft.Slider(min=0, max=0.5, divisions=10, value=0.3, expand=True,
                                  padding=ft.Padding.symmetric(horizontal=0, vertical=4))
-        share_row = ft.Row([ft.Text("validation share", size=13, color=S.INK), share_slider, share_text],
+        share_row = ft.Row([ft.Text("test share", size=13, color=S.INK), share_slider, share_text],
                            spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         standardize_cb = ft.Checkbox(label="standardize columns (z-scores)", value=True, active_color=S.INK,
                                      label_style=ft.TextStyle(size=13, color=S.INK))
@@ -1051,7 +1214,7 @@ async def main(page: ft.Page):
             if kind == "logic":
                 text = f"{problem.train_size} of {2 ** problem.inputs} input combinations  ·  {problem.inputs} inputs"
             elif kind == "sr":
-                text = (f"{len(problem.train[1])} training / {len(problem.test[1])} validation rows  ·  "
+                text = (f"{len(problem.train[1])} training / {len(problem.test[1])} test rows  ·  "
                         f"{problem.inputs} inputs")
             else:
                 text = f"{problem.train_size} training / {problem.test_size} test rows  ·  {problem.inputs} inputs"
@@ -1146,16 +1309,17 @@ async def main(page: ft.Page):
     # Toast: a small message bar, centred at the bottom of the window.
     # Flutter cannot update a SnackBar once shown, so the countdown needs our own bar.
     toast_label = ft.Text("", color=S.PANEL, font_family=S.MONO, size=13, max_lines=1,
-                          overflow=ft.TextOverflow.ELLIPSIS, expand=True)
+                          overflow=ft.TextOverflow.ELLIPSIS)
     toast_btn = ft.TextButton("", visible=False, style=ft.ButtonStyle(color="#F2B8A2"))
-    toast_layer = ft.Container(
-        ft.Row([ft.Container(ft.Row([toast_label, toast_btn], spacing=12,
+    # Only the bar itself takes space (a positioned container takes every click on its whole area, so it is
+    # not stretched over the window's width and centred by its left edge), and a bar without an action button
+    # lets clicks through to what lies below it.
+    TOAST_WIDTH = 520
+    toast_box = ft.Container(ft.Row([ft.Container(toast_label, expand=True), toast_btn], spacing=12,
                                     vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                             bgcolor=S.INK, border_radius=4, width=520, height=46,
-                             padding=ft.Padding.only(left=16, right=6, top=0, bottom=0))],
-               alignment=ft.MainAxisAlignment.CENTER),
-        left=0, right=0, bottom=28, visible=False,
-    )
+                             bgcolor=S.INK, border_radius=4, width=TOAST_WIDTH, height=46,
+                             padding=ft.Padding.only(left=16, right=6, top=0, bottom=0))
+    toast_layer = ft.Container(toast_box, left=0, bottom=28, visible=False)
     page.overlay.append(toast_layer)
     toast_state = {"token": 0}
 
@@ -1174,6 +1338,9 @@ async def main(page: ft.Page):
 
         toast_label.value = text
         toast_btn.visible = action is not None
+        toast_layer.ignore_interactions = action is None
+        width = page.width or page.window.width or TOAST_WIDTH
+        toast_layer.left = max(0, (width - TOAST_WIDTH) / 2)
         toast_btn.on_click = clicked
         toast_layer.visible = True
         for left in range(seconds, 0, -1):
@@ -1323,22 +1490,13 @@ async def main(page: ft.Page):
         """Only the parameters of the chosen selection method are editable (all of them with an
         adaptive control, which may switch the method)."""
         locked = run_state["locked"] if locked is None else locked
-        method = config.selection_method
-        free = adaptive()
-        s_tourn.disabled = locked or not (free or method in ("Tournament", "Double tournament", "ROIDS",
-                                                              "Batch Tournament"))
-        s_case_batch.disabled = locked or not (free or method in ("Batch Tournament", "Batch Lexicase"))
-        batch_order_dd.disabled = locked or not (free or method == "Batch Tournament")
-        s_parsimony.disabled = dt_order_dd.disabled = locked or not (free or method == "Double tournament")
-        s_eps.disabled = locked or not (free or method == "Fixed Epsilon-Lexicase")
-        own = method in gp.DOWNSAMPLED_METHODS          # methods with a down-sampling of their own
-        can = not own and method != "Random"            # the others may use the down-sampling setting
-        extra = can and config.downsampling != "None"
-        downsampling_dd.disabled = locked or not (free or can)
-        s_ds.disabled = locked or not (free or own or extra)
-        s_rho.disabled = s_k.disabled = locked or not (
-            free or method in gp.INFORMED_METHODS or (extra and config.downsampling == "Informed"))
-        s_gamma.disabled = locked or not (free or method == "ROIDS")
+        off = inactive_parameters(vars(config))
+        for key, control in (("tourn_size", s_tourn), ("case_batch_size", s_case_batch),
+                             ("batch_order", batch_order_dd), ("parsimony_size", s_parsimony),
+                             ("double_tournament_order", dt_order_dd), ("lexicase_epsilon", s_eps),
+                             ("downsampling", downsampling_dd), ("ds_rate", s_ds), ("parent_sampling_rate", s_rho),
+                             ("distance_interval", s_k), ("outlier_rate", s_gamma)):
+            control.disabled = locked or key in off
 
     # advanced parameters (shown with the "Advanced" switch)
     def changed_advanced(e=None):
@@ -1348,6 +1506,7 @@ async def main(page: ft.Page):
         config.ephemeral_mode = ephemeral_dd.value
         config.bloat_control = bloat_dd.value
         config.fitness_function = fitness_dd.value
+        config.synthesis_fitness = synthesis_fitness_dd.value
         config.parameter_control = control_dd.value
         sync_operator_buttons()
         try:
@@ -1366,10 +1525,11 @@ async def main(page: ft.Page):
     mutation_dd = adv_dropdown(config.mutation_type, gp.MUTATIONS)
     bloat_dd = adv_dropdown(config.bloat_control, gp.BLOAT_CONTROLS)
     fitness_dd = adv_dropdown(config.fitness_function, gp.FITNESS_FUNCTIONS)
+    synthesis_fitness_dd = adv_dropdown(config.synthesis_fitness, gp.PS_FITNESS_FUNCTIONS)
     control_dd = adv_dropdown(config.parameter_control, operators.BUILTIN["control"])
     subtree_dd = adv_dropdown(config.subtree_method, operators.OPTIONS["subtree_method"])
     ephemeral_dd = adv_dropdown(config.ephemeral_mode, operators.OPTIONS["ephemeral_mode"])
-    subtree_dd.width = ephemeral_dd.width = 326   # as wide as the operator dropdowns above and below
+    subtree_dd.width = ephemeral_dd.width = synthesis_fitness_dd.width = 326   # as wide as the operator dropdowns
 
     def subtree_commit(changed):
         """Keep the minimum depth of new subtrees at most the maximum."""
@@ -1403,22 +1563,20 @@ async def main(page: ft.Page):
 
     deep_switch = ft.Switch(value=config.deep_acceleration, on_change=changed_deep)
     advanced_controls = [numba_switch, deep_switch, crossover_dd, mutation_dd, s_inner, s_sub_min, s_sub_max, subtree_dd, ephemeral_dd,
-                         bloat_dd, fitness_dd, control_dd, s_size, s_elite, s_erc_lo, s_erc_hi,
+                         bloat_dd, fitness_dd, synthesis_fitness_dd, control_dd, s_size, s_elite, s_erc_lo, s_erc_hi,
                          seed_field]
 
     def sync_advanced_controls():
         locked = run_state["locked"]
-        sr = current_problem().kind == "sr"
-        free = adaptive()   # the operators may change during the run
-        mutation = config.mutation_type
-        new_subtrees = mutation in ("Uniform (subtree)", "Mixed") or mutation not in operators.BUILTIN["mutation"]
-        s_inner.disabled = locked or not (free or config.crossover_type == "Leaf-biased")
-        s_sub_min.disabled = s_sub_max.disabled = subtree_dd.disabled = locked or not (free or new_subtrees)
-        ephemeral_dd.disabled = locked or not (free or mutation in ("Ephemeral constants", "Mixed"))
-        s_size.disabled = locked or not (free or config.bloat_control == "Depth + size limit")
+        off = inactive_parameters(vars(config), sr=current_problem().kind == "sr",
+                                  ps=current_problem().kind == "ps")
+        for key, control in (("inner_node_probability", s_inner), ("subtree_min_depth", s_sub_min),
+                             ("subtree_max_depth", s_sub_max), ("subtree_method", subtree_dd),
+                             ("ephemeral_mode", ephemeral_dd), ("max_tree_size", s_size),
+                             ("fitness_function", fitness_dd), ("synthesis_fitness", synthesis_fitness_dd),
+                             ("erc_lo", s_erc_lo), ("erc_hi", s_erc_hi)):
+            control.disabled = locked or key in off
         numba_switch.disabled = locked or not fast.AVAILABLE
-        fitness_dd.disabled = locked or not sr
-        s_erc_lo.disabled = s_erc_hi.disabled = locked or not sr
 
     # ---- custom operators (Python functions) ----------------------------------
 
@@ -1628,7 +1786,7 @@ async def main(page: ft.Page):
     plot_adjust_switch = ft.Switch(value=config.plot_adjust, on_change=changed_plot_adjust)
 
     # Controls locked while a run exists (they define the run).
-    run_locked = [*advanced_controls, *ps_switches.values(), *logic_switches.values(), s_train, s_noise, s_outl, s_val, s_gens, s_pop, s_cx, s_mut, target_dropdown, custom_btn, delete_btn,
+    run_locked = [*advanced_controls, *ps_switches.values(), *logic_switches.values(), s_train, s_noise, s_outl, s_val, s_val_share, s_test, s_gens, s_pop, s_cx, s_mut, target_dropdown, custom_btn, delete_btn,
                   *switches.values(), selection_dropdown, init_dropdown, operator_btn,
                   s_min_depth, s_max_depth, s_max_tree]
 
@@ -1743,9 +1901,7 @@ async def main(page: ft.Page):
     async def show_tree(nodes, heading, subtitle, follow=False, key=None, uid=None):
         """Tree dialog; `follow` = keep showing the current best individual. The switch in the title
         shows the individual's ancestry instead: its parents, their parents, … over the last generations."""
-        tree_state.update(nodes=nodes, uid=uid)
-        if tree_state["mode"] == "ancestry" and (uid is None or run is None):
-            tree_state["mode"] = "tree"
+        tree_state.update(nodes=nodes, uid=uid, mode="tree")   # always opens on the parse tree
         png, w, h = await asyncio.to_thread(render_tree_view)
         # Small trees are shown at their natural size, large ones are scaled to fit;
         # scroll / pinch to zoom, drag to pan.
@@ -1984,7 +2140,8 @@ async def main(page: ft.Page):
                                               alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                               vertical_alignment=ft.CrossAxisAlignment.CENTER),
                                        ft.Row([target_dropdown, delete_btn], spacing=4)], spacing=4),
-                            s_train.control, s_noise.control, s_outl.control, s_val.control,
+                            s_train.control, s_noise.control, s_outl.control,
+                            s_val.control, s_val_share.control, val_info, s_test.control,
                         ]),
                         ft.Container(height=14),
                         section("Evolution", [s_gens.control, s_pop.control, s_cx.control, s_mut.control]),
@@ -2050,9 +2207,12 @@ async def main(page: ft.Page):
             toast(f"Could not save the file: {exc}", seconds=5)
 
     def plot_file_name(which, ext):
+        if which == "overview_cd":
+            return f"gpexplore_experiment_all-problems_critical_difference.{ext}"
         if which.startswith("exp_"):
             name = file_stem(problem_title(exp["view"])) if exp["view"] else "experiment"
             part = "final" if which == "exp_final" else ("convergence" if exp_view["mode"] == "main"
+                                                         else "critical_difference" if exp_view["mode"] == "cd"
                                                          else exp_view["mode"])
             return f"gpexplore_experiment_{name}_{part}.{ext}"
         settings = run.settings if run is not None else config.run_settings()
@@ -2072,6 +2232,8 @@ async def main(page: ft.Page):
         snap = last_snapshot if run is not None else None
         settings = run.settings if run is not None else config.run_settings()
         with plots.output_format(fmt):
+            if which == "overview_cd":
+                return render_overview_cd()
             if which.startswith("exp_"):
                 return render_experiment_plot(which)
             if which == "tree":
@@ -2166,14 +2328,14 @@ async def main(page: ft.Page):
         sync_card_titles()
         if card_view["fit"] != "main":
             fit_gesture.mouse_cursor = ft.MouseCursor.BASIC
-        s_val.label_text.value = "Test set size" if ps else "Validation set size"
+        sync_validation_controls()
         if logic or dataset:
             # Boolean problems use the whole truth table, data sets their fixed split
-            s_train.disabled = s_val.disabled = True
+            s_train.disabled = s_test.disabled = True
             logic_signature.value = (f"{', '.join(problem.arg_names)} → output   ({problem.train_size} rows)"
                                      if logic else "—")
         else:
-            s_train.disabled = s_val.disabled = run_state["locked"]
+            s_train.disabled = s_test.disabled = run_state["locked"]
             logic_signature.value = "—"
         if ps and not logic:
             # noise and outliers only make sense for numeric regression targets
@@ -2276,7 +2438,7 @@ async def main(page: ft.Page):
         if problem.kind == "sr":
             return "training error", "validation error"
         if problem.kind == "ps":
-            return "training solved", "test solved*"
+            return "training solved", "validation solved"
         return "rows correct", ""
 
     def pop_fmt(problem, v):
@@ -2343,7 +2505,8 @@ async def main(page: ft.Page):
                                      ink=True, tooltip="Show the tree"))
         unique = len({r[0] for r in snap.population})
         pop_title.value = (f"Generation {snap.generation}  ·  {len(rows)} individuals  ·  {unique} different trees"
-                           + ("   (* on a sample of the test set)" if problem.kind == "ps" else ""))
+                           + ("   (the validation value chooses the best individual)" if problem.kind != "logic"
+                              else ""))
         pop_list.controls = [row(r) for r in rows]
         page.update()
 
@@ -2514,9 +2677,9 @@ async def main(page: ft.Page):
         list_row("Tournament order", None, "Double tournament: which of the two tournaments comes first.", dt_order_dd, name_mono=False),
         list_row("Fixed ε", None, "Error tolerance per case (ε-lexicase with fixed ε).", s_eps.control, name_mono=False),
         list_row("Parent sampling rate s", None, "Share of the population used to measure distances "
-                 "between training cases (informed down-sampling and ROIDS).", s_rho.control, name_mono=False),
+                 "between training cases (informed and ROIDS down-sampling).", s_rho.control, name_mono=False),
         list_row("Distance interval k", None, "Generations between two updates of the case distances "
-                 "(informed down-sampling and ROIDS).", s_k.control, name_mono=False),
+                 "(informed and ROIDS down-sampling).", s_k.control, name_mono=False),
         list_row("Crossover", None, "One-point subtree crossover; leaf-biased picks the crossover point "
                  "among the inner nodes with the probability below (Koza).", operator_control("crossover"),
                  name_mono=False),
@@ -2535,6 +2698,10 @@ async def main(page: ft.Page):
                  "or all of them by new random values.", ephemeral_dd, name_mono=False),
         list_row("Fitness function", None, "Symbolic regression only. Linear scaling (Keijzer 2003) fits "
                  "a + b·f(x) to the data before measuring the error.", operator_control("fitness"), name_mono=False),
+        list_row("Fitness (program synthesis)", None, "Program synthesis only: share of solved training cases, "
+                 "or how far the outputs are off, as mean error per case (absolute difference for numbers, "
+                 "Levenshtein distance for strings and vectors, 0/1 for Booleans) or its square.",
+                 synthesis_fitness_dd, name_mono=False),
         list_row("Random constants", None, "Symbolic regression only: range of the integer random constants "
                  "(ERC).", ft.Row([s_erc_lo.control, s_erc_hi.control], spacing=10), name_mono=False),
         list_row("Bloat control", None, "Depth limit (always), additionally a size limit, or lexicographic "
@@ -2597,8 +2764,18 @@ async def main(page: ft.Page):
         if exp["running"]:
             toast("Stop the experiment first.", seconds=4)
             return
+        await reset()   # the finished run belongs to the old settings
+        size_memory.clear()
         config.reset_settings()
         config.exp_workers = max(1, CORES - 1)
+        regenerate_data()   # data of the default problem, before anything is drawn again
+        sync_all_controls()
+        await select_problem(config.target_function)
+        toast("All settings reset to their defaults", seconds=4)
+        page.update()
+
+    def sync_all_controls():
+        """Every input shows its value in config (after a reset)."""
         for slider in ParamSlider.instances:
             slider.set(getattr(config, slider.attr))
             slider.set_expert(config.expert_mode)
@@ -2607,6 +2784,7 @@ async def main(page: ft.Page):
                 switch.value = getattr(config, flag)
         seed_field.value, seed_field.error = str(config.seed), None
         subtree_dd.value, ephemeral_dd.value = config.subtree_method, config.ephemeral_mode
+        synthesis_fitness_dd.value = config.synthesis_fitness
         dt_order_dd.value, downsampling_dd.value = config.double_tournament_order, config.downsampling
         batch_order_dd.value = config.batch_order
         numba_switch.value = config.numba_acceleration and fast.AVAILABLE
@@ -2618,11 +2796,15 @@ async def main(page: ft.Page):
         refresh_operator_options()
         sync_selection_controls()
         sync_advanced_controls()
-        await select_problem(config.target_function)
-        toast("All settings reset to their defaults", seconds=4)
-        page.update()
+        sync_validation_controls()
 
-    settings_reset_btn = link_button(ft.Icons.RESTART_ALT, "Reset all settings to defaults", open_reset_dialog)
+    settings_reset_btn = ft.FilledButton(
+        content=ft.Row([ft.Icon(ft.Icons.RESTART_ALT, size=16, color="#FFFFFF"),
+                        ft.Text("Reset all settings", size=13, color="#FFFFFF")], spacing=6, tight=True),
+        on_click=open_reset_dialog, height=34,
+        style=ft.ButtonStyle(bgcolor={ft.ControlState.DEFAULT: S.ACCENT, ft.ControlState.DISABLED: S.RULE},
+                             shape=ft.RoundedRectangleBorder(radius=4), mouse_cursor=HAND,
+                             padding=ft.Padding.symmetric(horizontal=14, vertical=0)))
 
     advanced_switch.on_change = toggle_advanced
     parameters_column = ft.Column(
@@ -2639,13 +2821,15 @@ async def main(page: ft.Page):
                          s_case_batch.control, name_mono=False),
                 list_row("Batch order", None, "Batch tournament: cases shuffled into batches (BTSS) or sorted by "
                          "difficulty, hardest first (BTS, de Melo et al. 2019).", batch_order_dd, name_mono=False),
-                list_row("Down-sampling", None, "Selection on a random or informed subset of the training cases, "
-                         "new in each generation (for the methods without their own down-sampling).", downsampling_dd,
+                list_row("Down-sampling", None, "Selection on a random, informed or ROIDS (informed, outliers "
+                         "excluded) subset of the training cases, new in each generation (for the methods without "
+                         "their own down-sampling).", downsampling_dd,
                          name_mono=False),
                 list_row("Down-sample rate d", None, "Share of training cases in each down-sample (down-sampling setting, "
                          "DS / IDS lexicase methods and ROIDS).", s_ds.control, name_mono=False),
                 list_row("Outlier rate γ", None, "Share of training cases with the highest mean error that are "
-                         "excluded before down-sampling (ROIDS only).", s_gamma.control, name_mono=False),
+                         "excluded before down-sampling (ROIDS method or ROIDS down-sampling).", s_gamma.control,
+                         name_mono=False),
                 list_row("Initialization method", None, "How the individuals of the first generation are created.", operator_control("initialization"), name_mono=False),
                 list_row("Min. initial tree depth", None, "Minimum tree depth of the individuals in the first generation.", s_min_depth.control, name_mono=False),
                 list_row("Max. initial tree depth", None, "Maximum tree depth of the individuals in the first generation.", s_max_depth.control, name_mono=False),
@@ -2655,8 +2839,7 @@ async def main(page: ft.Page):
                 list_row("Random seed", None, "Same seed and settings give the same run; 0 = a new random run each time.",
                          seed_field, name_mono=False),
             ], spacing=0), padding=0),
-            ft.Row([advanced_switch, ft.Text("Show advanced settings / parameters", size=13, color=S.INK),
-                    ft.Container(expand=True), settings_reset_btn],
+            ft.Row([advanced_switch, ft.Text("Show advanced settings / parameters", size=13, color=S.INK)],
                    spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER,
                    key=ft.ScrollKey("advanced_switch")),
             advanced_card,
@@ -2685,6 +2868,9 @@ async def main(page: ft.Page):
         list_row("Expert mode", None, "Number fields instead of sliders, everywhere in the app: values outside "
                  "the slider ranges become possible, only real limits remain (e.g. probabilities 0 – 1). "
                  "Switching back moves such values to the nearest end of the slider.", expert_switch, name_mono=False),
+        list_row("Reset all settings", None, "Problem, evolution, function set, parameters, experiment and app "
+                 "settings back to their defaults (after a confirmation). Custom problems, operators and functions "
+                 "stay saved.", settings_reset_btn, name_mono=False),
     ], spacing=0), padding=0)
 
     settings_view = ft.Container(
@@ -2735,61 +2921,125 @@ async def main(page: ft.Page):
     # results: problem key -> per configuration a list of run results (None while open);
     # view: the problem whose results are shown
     exp = {"configs": [], "problems": [], "results": {}, "analyses": {}, "view": None, "pinned": False,
-           "pool": None, "running": False, "stop": False, "started": 0.0, "done": 0, "total": 0}
-    exp_sizes = {"exp_final": plots.DEFAULT_SIZE, "exp_conv": plots.DEFAULT_SIZE}
+           "pool": None, "running": False, "stop": False, "started": 0.0, "done": 0, "total": 0,
+           }
+    exp_sizes = {"exp_final": plots.DEFAULT_SIZE, "exp_conv": plots.DEFAULT_SIZE, "overview_cd": (900, 240)}
     exp_view = {"mode": "main"}   # right plot: median curves of the compared value, or a dynamics view
     exp_timer = {"handle": None}
 
-    # settings shown in the configuration list (only those that differ between configurations)
-    DESCRIBED = [("selection_method", "selection", None), ("population_size", "population", None),
-                 ("generations", "generations", None), ("crossover_probability", "crossover", None),
-                 ("mutation_probability", "mutation", None), ("tourn_size", "tournament", None),
-                 ("parsimony_size", "parsimony size", None), ("double_tournament_order", "order", None),
-                 ("lexicase_epsilon", "fixed ε", None),
-                 ("downsampling", "down-sampling", None), ("ds_rate", "down-sample rate", None), ("initialization", "init", None),
-                 ("case_batch_size", "case batch", None), ("batch_order", "batch order", None),
-                 ("max_tree_depth", "max depth", None), ("crossover_type", "crossover type", None),
-                 ("inner_node_probability", "inner nodes", None),
-                 ("mutation_type", "mutation type", None), ("subtree_min_depth", "subtree min. depth", None),
-                 ("subtree_max_depth", "subtree max. depth", None), ("subtree_method", "subtree method", None),
-                 ("ephemeral_mode", "ephemeral", None), ("bloat_control", "bloat", None),
-                 ("max_tree_size", "max size", None), ("elitism", "elitism", None),
-                 ("fitness_function", "fitness", None), ("numba_acceleration", "numba", None),
-                 ("deep_acceleration", "deep trees", None), ("parameter_control", "control", None),
-                 ("training_y", "training cases", len),
-                 ("validation_y", "validation cases", len)]
+    # Configuration list: every parameter in which the configurations differ, with these short names (in
+    # this order; anything else by its own name). Data arrays, the seed (the experiment sets it) and the
+    # origin problem are not compared; custom code is compared by its text.
+    PARAM_NAMES = {
+        "selection_method": "selection", "population_size": "population", "generations": "generations",
+        "crossover_probability": "crossover", "mutation_probability": "mutation", "tourn_size": "tournament",
+        "parsimony_size": "parsimony size", "double_tournament_order": "order", "lexicase_epsilon": "fixed ε",
+        "case_batch_size": "case batch", "batch_order": "batch order", "downsampling": "down-sampling",
+        "ds_rate": "down-sample rate", "parent_sampling_rate": "parent sampling", "distance_interval":
+        "distance interval", "outlier_rate": "outlier γ", "initialization": "init",
+        "min_initial_tree_depth": "min. init depth", "max_initial_tree_depth": "max. init depth",
+        "max_tree_depth": "max depth", "crossover_type": "crossover type", "inner_node_probability": "inner nodes",
+        "mutation_type": "mutation type", "subtree_min_depth": "subtree min. depth",
+        "subtree_max_depth": "subtree max. depth", "subtree_method": "subtree method", "ephemeral_mode": "ephemeral",
+        "bloat_control": "bloat", "max_tree_size": "max size", "elitism": "elitism", "fitness_function": "fitness",
+        "erc_lo": "ERC min", "erc_hi": "ERC max", "parameter_control": "control",
+        "training_set_size": "training cases", "noise_intensity": "noise", "outlier_share": "outliers",
+        "validation_set_size": "validation cases", "validation_share": "validation share",
+        "test_set_size": "test cases", "ps:training_set_size": "PS training cases",
+        "ps:validation_set_size": "PS validation cases", "ps:test_set_size": "PS test cases",
+        "synthesis_fitness": "PS fitness", "numba_acceleration": "numba", "deep_acceleration": "deep trees",
+    }
     BLOCK_FLAGS = [k for k in config.RUN_SETTING_KEYS if k.endswith("_func") or k.endswith("_erc")
                    or k.startswith("ps_") or k.startswith("logic_")]
+    FLAG_NAMES = {**{flag: name.split("(")[0] for name, _, _, flag in FUNCTION_ROWS},
+                  **{flag: label for flag, label, _, _ in synthesis.GROUPS},
+                  **{flag: gate.name for flag, gate in synthesis.LOGIC_GATES}}
+    NOT_COMPARED = (set(config.DATA_KEYS) | set(BLOCK_FLAGS) | {"seed", "target_function", "problem", "problem_entry",
+                                                               "custom_library", "custom_operators",
+                                                               "custom_functions"})
 
-    def describe(settings, keys):
+    def config_view(c):
+        """Parameters, data settings and custom code of a configuration in one dict (for the descriptions)."""
+        view = {**c["settings"], **c["data"]}
+        for kind, code in (c["settings"].get("custom_operators") or {}).items():
+            view[f"code:{kind}"] = code
+        functions = c["settings"].get("custom_functions") or {}
+        view["code:functions"] = tuple(sorted((area, tuple(codes)) for area, codes in functions.items() if codes))
+        for key in exp["problems"] or [c["problem"]]:   # the function set on every problem of the experiment
+            if key in problems.REGISTRY:
+                on = problem_blocks(c, key)
+                view[f"blocks@{key}"] = tuple(f for f in BLOCK_FLAGS if on[f] and f in usable_flags(c, key))
+        ps_keys = [k for k in exp["problems"] or [c["problem"]] if has_ps_sizes(k)]
+        if ps_keys:   # data sizes on program synthesis problems (as on the first one)
+            view.update({f"ps:{k}": v for k, v in ps_sizes(c, ps_keys[0]).items()})
+        return view
+
+    def compared_order(keys):
+        blocks = [k for k in keys if k.startswith("blocks@")]
+        return ([k for k in PARAM_NAMES if k in keys] + sorted(k for k in keys if k not in PARAM_NAMES
+                                                              and k not in blocks)
+                + [f"blocks@{p}" for p in exp["problems"] if f"blocks@{p}" in blocks])
+
+    def show_value(value):
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        if isinstance(value, float):
+            return f"{value:g}"
+        return str(value)
+
+    def describe(view, keys):
         parts = []
-        for key, name, conv in DESCRIBED:
-            if key in keys:
-                value = conv(settings[key]) if conv else settings.get(key)
-                parts.append(f"{name} {value}")
-        if "blocks" in keys:
-            parts.append("blocks " + ", ".join(k.split("_")[1] if "_" in k else k
-                                               for k in BLOCK_FLAGS if settings.get(k)))
+        views = [config_view(c) for c in exp["configs"]]
+        for key in compared_order(keys):
+            if key.startswith("blocks@"):
+                # only the switches in which the configurations differ on this problem, and their state here
+                sets = [set(v.get(key, ())) for v in views]
+                differing = [f for f in BLOCK_FLAGS if any(f in x for x in sets) and not all(f in x for x in sets)]
+                states = ", ".join(f"{FLAG_NAMES.get(f, f).strip()} {'on' if f in view.get(key, ()) else 'off'}"
+                                   for f in differing)
+                parts.append(f"{problem_title(key[7:])}: {states}")
+                continue
+            if key == "code:functions":
+                names = [re.search(r"def\s+(\w+)", code).group(1) for _, codes in view[key] for code in codes
+                         if re.search(r"def\s+(\w+)", code)]
+                parts.append("custom functions " + (", ".join(names) if names else "none"))
+            elif key.startswith("code:"):
+                if view.get(key) is None:
+                    continue   # a built-in operator: its name is shown anyway
+                kind = key[5:]
+                versions = list(dict.fromkeys(v[key] for v in views if v.get(key) is not None))
+                name = view.get(operators.KINDS[kind].setting, kind)
+                parts.append(f"{name} (code {versions.index(view[key]) + 1})")
+            elif key in view:
+                parts.append(f"{PARAM_NAMES.get(key, key.replace('_', ' '))} {show_value(view[key])}")
         return "  ·  ".join(parts)
 
     def differing_keys():
-        settings = [c["settings"] for c in exp["configs"]]
-        if len(settings) < 2:
+        views = [config_view(c) for c in exp["configs"]]
+        if len(views) < 2:
             return {"selection_method", "population_size", "generations", "crossover_probability",
                     "mutation_probability"}
         keys = set()
-        for key, _, conv in DESCRIBED:
-            values = [repr(conv(s[key]) if conv else s.get(key)) for s in settings]
-            if len(set(values)) > 1:
+        for key in set().union(*views) - NOT_COMPARED:
+            if len({repr(v.get(key)) for v in views}) > 1:
                 keys.add(key)
-        if len({tuple(bool(s.get(k)) for k in BLOCK_FLAGS) for s in settings}) > 1:
-            keys.add("blocks")
         return keys or {"selection_method"}
 
     exp_rows = ft.Column(spacing=0)
     cores_text = mono(f"{CORES} CPU cores", size=13)
     exp_status = mono("", size=12.5, max_lines=1)
     exp_progress = ft.ProgressBar(value=0, color=S.ACCENT, bgcolor=S.RULE, bar_height=4, border_radius=2)
+
+    def hover_row(row, base=None):
+        """Table row that is highlighted while the mouse is over it (so it can be followed across the
+        columns); `base`: its background otherwise."""
+        row.bgcolor = base
+
+        def hovered(e):
+            row.bgcolor = S.ROW_HOVER if e.data in (True, "true") else base
+            row.update()
+        row.on_hover = hovered
+        return row
 
     def exp_labels():
         return [c["label"].strip() or f"Configuration {i + 1}" for i, c in enumerate(exp["configs"])]
@@ -2839,7 +3089,10 @@ async def main(page: ft.Page):
             async def rename_done(e):
                 await refresh_experiment()
 
-            def removed(e, c=c):
+            def edit(e, c=c):
+                open_config_editor(c)
+
+            async def removed(e, c=c):
                 exp["configs"].remove(c)
                 clear_results()
                 sync_exp_controls()
@@ -2852,24 +3105,27 @@ async def main(page: ft.Page):
                                   on_submit=rename_done,
                                   text_style=ft.TextStyle(size=13, color=S.FAINT if exp["running"] else S.INK),
                                   disabled=exp["running"])
-            rows.append(ft.Container(
+            icon_style = ft.ButtonStyle(icon_color={ft.ControlState.DEFAULT: S.MUTED, ft.ControlState.DISABLED: S.RULE})
+            rows.append(hover_row(ft.Container(
                 ft.Row([ft.Container(width=10, height=10, bgcolor=color, border_radius=2), field_,
-                        mono(describe(c["settings"], keys), size=12.5, expand=True, max_lines=2,
+                        mono(describe(config_view(c), keys), size=12.5, expand=True, max_lines=2,
                              overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.TextButton("Edit", icon=ft.Icons.EDIT_OUTLINED, on_click=edit, disabled=exp["running"],
+                                      tooltip="Edit all parameters of this configuration",
+                                      style=ft.ButtonStyle(color={ft.ControlState.DEFAULT: S.ACCENT,
+                                                                  ft.ControlState.DISABLED: S.RULE})),
                         ft.IconButton(ft.Icons.DELETE_OUTLINE, icon_size=18, tooltip="Remove configuration",
-                                      on_click=removed, disabled=exp["running"],
-                                      style=ft.ButtonStyle(icon_color={ft.ControlState.DEFAULT: S.MUTED,
-                                                                       ft.ControlState.DISABLED: S.RULE}))],
+                                      on_click=removed, disabled=exp["running"], style=icon_style)],
                        spacing=14, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 padding=ft.Padding.symmetric(horizontal=20, vertical=6),
-                border=ft.Border(bottom=ft.BorderSide(1, S.RULE_SOFT))))
+                border=ft.Border(bottom=ft.BorderSide(1, S.RULE_SOFT)))))
         if not rows:
             rows.append(ft.Container(ft.Text("Add the current settings as the first configuration, change "
                                              "something (e.g. the selection method) and add them again.",
                                              size=13, color=S.INK),
                                      padding=ft.Padding.symmetric(horizontal=20, vertical=14)))
         exp_rows.controls = rows
-        exp_add_btn.disabled = exp["running"] or len(exp["configs"]) >= len(S.CATEGORICAL)
+        exp_add_btn.disabled = exp_new_btn.disabled = exp["running"] or len(exp["configs"]) >= len(S.CATEGORICAL)
         exp_script_btn.disabled = not exp["configs"]
         rebuild_problem_chips()
 
@@ -2971,34 +3227,499 @@ async def main(page: ft.Page):
 
     choose_problems_btn = link_button(ft.Icons.ADD, "Choose problems", open_problem_dialog)
 
-    async def add_configuration(e):
-        settings = config.run_settings()
-        problem = settings["problem"]
-        if not exp["problems"]:
-            exp["problems"].append(problem.expression)   # by default the selected problem
-            exp["view"] = problem.expression
+    def config_label(settings):
+        """Name of a new configuration: its selection method (and down-sampling), unique in the experiment."""
         label = dict(gp.SELECTION_METHODS).get(settings["selection_method"], settings["selection_method"])
         label = label.split(" (")[0]
         method = settings["selection_method"]
         if (settings.get("downsampling", "None") != "None" and method not in gp.DOWNSAMPLED_METHODS
                 and method != "Random"):
-            label += " + " + ("DS" if settings["downsampling"] == "Random" else "IDS")
+            label += " + " + {"Random": "DS", "Informed": "IDS"}.get(settings["downsampling"], settings["downsampling"])
         taken = {c["label"] for c in exp["configs"]}
         if label in taken:
             k = 2
             while f"{label} {k}" in taken:
                 k += 1
             label = f"{label} {k}"
-        exp["configs"].append({"label": label, "settings": experiments.job_settings(settings),
-                               "problem": problem.expression,
-                               "sizes": (config.training_set_size, config.validation_set_size,
-                                         config.noise_intensity, config.outlier_share)})
+        return label
+
+    def new_configuration():
+        """A configuration from the current settings (not yet added to the experiment). On a program
+        synthesis problem its data sizes go to ps_data (where they differ from the problem's own), and the
+        sizes for regression are those last used there."""
+        settings = config.run_settings()
+        problem = settings["problem"]
+        data, ps_data = config.data_settings(), {}
+        if has_ps_sizes(problem.expression):
+            regression = size_memory.get("sr") or {k: config.DEFAULTS[k] for k in PS_SIZE_KEYS}
+            own = {"training_set_size": problem.train_size, "validation_set_size": regression["validation_set_size"],
+                   "test_set_size": problem.test_size}
+            ps_data = {k: data[k] for k in PS_SIZE_KEYS if data[k] != own[k]}
+            data.update(regression)
+        return {"label": config_label(settings), "settings": experiments.job_settings(settings),
+                "problem": problem.expression, "data": data,
+                "blocks": {},        # function set per problem, where edited
+                "ps_data": ps_data}  # data sizes on program synthesis problems, where edited
+
+    def use_problem_if_none(c):
+        if not exp["problems"]:
+            exp["problems"].append(c["problem"])   # by default the selected problem
+            exp["view"] = c["problem"]
+
+    async def add_configuration(e):
+        c = new_configuration()
+        use_problem_if_none(c)
+        exp["configs"].append(c)
         clear_results()
         sync_exp_controls()
         sync_exp_status()
         await refresh_experiment()
 
     exp_add_btn = link_button(ft.Icons.ADD, "Add current settings", add_configuration)
+
+    def add_edited_configuration(e):
+        """The editor, preset with the current settings: added only on saving."""
+        if not exp["running"] and len(exp["configs"]) < len(S.CATEGORICAL):
+            open_config_editor(new_configuration(), new=True)
+
+    exp_new_btn = link_button(ft.Icons.TUNE, "Add configuration", add_edited_configuration)
+
+    # ---- editing a configuration (dialog; the settings in the other tabs stay as they are) ----
+
+    def operator_options(kind, current):
+        builtin = list(gp.SELECTION_METHODS) if kind == "selection" else [(o, o) for o in operators.BUILTIN[kind]]
+        options = builtin + [(name, f"{name}  (custom)") for name in operators.REGISTRY[kind]]
+        if current not in {k for k, _ in options}:
+            options.append((current, f"{current}  (no longer saved)"))
+        return options
+
+    NUMBER = ("number",)   # a number: a slider as in the tabs (a number field in expert mode)
+    # (section, [(key, label, field type)]); data settings live in c["data"], the rest in c["settings"]
+    EDITOR_SECTIONS = [
+        ("Data", [
+            ("training_set_size", "Training set size", NUMBER),
+            ("noise_intensity", "Training noise", NUMBER),
+            ("outlier_share", "Training outliers", NUMBER),
+            ("validation_set_size", "Validation set size", NUMBER),
+            ("validation_share", "Validation set (share of the training rows, data sets)", NUMBER),
+            ("test_set_size", "Test set size", NUMBER)]),
+        ("Program synthesis", [   # sizes of the generated cases (edge cases first) and the fitness
+            ("ps:training_set_size", "Training set size", NUMBER),
+            ("ps:validation_set_size", "Validation set size", NUMBER),
+            ("ps:test_set_size", "Test set size", NUMBER),
+            ("synthesis_fitness", "Fitness function", ("choice", "synthesis_fitness"))]),
+        ("Evolution", [
+            ("generations", "Generations", NUMBER),
+            ("population_size", "Population size", NUMBER),
+            ("crossover_probability", "Crossover probability", NUMBER),
+            ("mutation_probability", "Mutation probability", NUMBER),
+            ("elitism", "Elitism", NUMBER),
+            ("initialization", "Initialization", ("operator", "initialization")),
+            ("min_initial_tree_depth", "Min. initial tree depth", NUMBER),
+            ("max_initial_tree_depth", "Max. initial tree depth", NUMBER),
+            ("max_tree_depth", "Max. tree depth", NUMBER)]),
+        ("Selection", [
+            ("selection_method", "Selection method", ("operator", "selection")),
+            ("tourn_size", "Tournament size", NUMBER),
+            ("parsimony_size", "Parsimony size", NUMBER),
+            ("double_tournament_order", "Tournament order", ("choice", "double_tournament_order")),
+            ("lexicase_epsilon", "Fixed ε", NUMBER),
+            ("case_batch_size", "Case batch size b", NUMBER),
+            ("batch_order", "Batch order", ("choice", "batch_order")),
+            ("downsampling", "Down-sampling", ("choice", "downsampling")),
+            ("ds_rate", "Down-sample rate d", NUMBER),
+            ("parent_sampling_rate", "Parent sampling rate s", NUMBER),
+            ("distance_interval", "Distance interval k", NUMBER),
+            ("outlier_rate", "Outlier rate γ", NUMBER)]),
+        ("Variation, bloat and fitness", [
+            ("crossover_type", "Crossover", ("operator", "crossover")),
+            ("inner_node_probability", "Inner-node probability", NUMBER),
+            ("mutation_type", "Mutation", ("operator", "mutation")),
+            ("subtree_min_depth", "Subtree min. depth", NUMBER),
+            ("subtree_max_depth", "Subtree max. depth", NUMBER),
+            ("subtree_method", "Subtree method", ("choice", "subtree_method")),
+            ("ephemeral_mode", "Ephemeral mutation", ("choice", "ephemeral_mode")),
+            ("bloat_control", "Bloat control", ("operator", "bloat")),
+            ("max_tree_size", "Max. tree size", NUMBER),
+            ("fitness_function", "Fitness function", ("operator", "fitness")),
+            ("erc_lo", "ERC min", NUMBER),
+            ("erc_hi", "ERC max", NUMBER),
+            ("parameter_control", "Adaptive control", ("operator", "control"))]),
+    ]
+    FLAG_LABELS = ([(flag, name.split("(")[0]) for name, kind, _, flag in FUNCTION_ROWS]
+                   + [(flag, label) for flag, label, _, _ in synthesis.GROUPS]
+                   + [(flag, gate.name) for flag, gate in synthesis.LOGIC_GATES])
+
+    SCOPED = ("training_set_size", "test_set_size", "noise_intensity", "outlier_share", "validation_set_size",
+              "validation_share", "fitness_function", "erc_lo", "erc_hi", "ps:training_set_size",
+              "ps:validation_set_size", "ps:test_set_size", "synthesis_fitness")   # act only on some problems
+    CHOICE_OPTIONS = {"synthesis_fitness": gp.PS_FITNESS_FUNCTIONS}   # choices not in operators.OPTIONS
+
+    def editor_scope(c):
+        """Where configuration c's settings act, problem by problem, exactly as the batch uses them
+        (settings_for): (applies: setting -> problem keys where it has an effect, run keys: the problems
+        of the experiment). Data settings act only on problems whose data they make (synthetic regression:
+        sizes, noise, outliers and validation size; program synthesis: its own sizes and fitness; data sets:
+        the validation share), the fitness function on regression problems, the ERC range where integer
+        constants are used."""
+        run_keys = [k for k in (exp["problems"] or [c["problem"]]) if k in problems.REGISTRY]
+        applies = {}
+        for k in run_keys:
+            p = problems.REGISTRY[k]
+            found = set()
+            if p.kind == "sr" and not getattr(p, "dataset", False):
+                found |= {"training_set_size", "test_set_size", "noise_intensity", "outlier_share"}
+            source = problems.validation_source(p)
+            if source == "generated" and p.kind == "sr":
+                found.add("validation_set_size")
+            elif source == "split":
+                found.add("validation_share")
+            if has_ps_sizes(k):   # program synthesis: sizes of its own, and its fitness
+                found |= {"ps:training_set_size", "ps:validation_set_size", "ps:test_set_size", "synthesis_fitness"}
+            if p.kind == "sr":
+                found.add("fitness_function")
+            if "int101_erc" in usable_flags(c, k):
+                found |= {"erc_lo", "erc_hi"}
+            for key in found:
+                applies.setdefault(key, []).append(k)
+        return applies, run_keys
+
+    def problem_list(keys):
+        titles = [problem_title(k) for k in keys]
+        return ", ".join(titles) if len(titles) <= 3 else ", ".join(titles[:3]) + f" and {len(titles) - 3} more"
+
+    def open_config_editor(c, new=False):
+        """Dialog with the parameters of configuration c: the same inputs as in the tabs (sliders, number
+        fields only in expert mode), parameters without effect greyed out, only the data settings and
+        function-set switches that matter for the experiment's kinds of problems. Changed fields are marked;
+        saving discards the configuration's results only if something changed. `new`: c is not in the
+        experiment yet (Add configuration) and is added on saving."""
+        if exp["running"]:
+            return
+        index = len(exp["configs"]) if new else exp["configs"].index(c)
+        color = S.CATEGORICAL[index % len(S.CATEGORICAL)]
+        applies, run_keys = editor_scope(c)
+        hidden = {k for k in SCOPED if not applies.get(k)}
+
+        def where(key):
+            """'only on …' for a setting that acts on some of the experiment's problems only; for the
+            program synthesis sizes also the sizes of the problems where they differ."""
+            used = applies.get(key, [])
+            text = None if set(used) >= set(run_keys) else "only on " + problem_list(used)
+            if key.startswith("ps:"):
+                values = {k: ps_sizes(c, k)[key[3:]] for k in used}
+                if len(set(values.values())) > 1:
+                    now = ", ".join(f"{problem_title(k)} {v}" for k, v in values.items())
+                    text = (text + "  ·  " if text else "") + f"now {now}; a change applies to all"
+            return text
+        sliders = {sl.attr: sl for sl in ParamSlider.instances}
+        expert = config.expert_mode
+        fields = {}   # key -> dict(get, mark, disable, original, label)
+        save_btn = ft.FilledButton("Save", icon=ft.Icons.CHECK, style=ft.ButtonStyle(
+            bgcolor={ft.ControlState.DEFAULT: S.ACCENT, ft.ControlState.DISABLED: S.RULE},
+            color={ft.ControlState.DEFAULT: "#FFFFFF", ft.ControlState.DISABLED: S.FAINT},
+            icon_color={ft.ControlState.DEFAULT: "#FFFFFF", ft.ControlState.DISABLED: S.FAINT},
+            shape=ft.RoundedRectangleBorder(radius=4)))
+        summary = ft.Text("No changes yet", size=12.5, color=S.MUTED)
+
+        def original(key):
+            if key.startswith("ps:"):   # as on the first program synthesis problem
+                return ps_sizes(c, applies[key][0])[key[3:]]
+            return c["data"][key] if key in config.DATA_SETTING_KEYS else c["settings"].get(key, config.DEFAULTS.get(key))
+
+        def number_control(key, value, on_change):
+            """(control, get, mark): a slider with the range and step of the tab's slider (widened to the
+            current value), or in expert mode a number field limited only by the real limits."""
+            sl = sliders[key.split(":")[-1]]   # ps:training_set_size: as training_set_size
+            is_float = sl.is_float
+            if expert:
+                lo, hi = HARD_LIMITS.get(key.split(":")[-1], (None, None))
+                field_ = ft.TextField(value=sl._text(value), width=260, dense=True, border_color=S.RULE,
+                                      focused_border_color=S.INK, border_radius=4, on_change=on_change,
+                                      text_style=ft.TextStyle(font_family=S.MONO, size=12.5, color=S.INK),
+                                      keyboard_type=ft.KeyboardType.NUMBER)
+
+                def get():
+                    text = (field_.value or "").strip().replace(",", ".")
+                    try:
+                        v = float(text) if is_float else int(text)
+                    except ValueError:
+                        raise ValueError("number" if is_float else "whole number") from None
+                    if (lo is not None and v < lo) or (hi is not None and v > hi):
+                        raise ValueError(f"{lo if lo is not None else '…'} – {hi if hi is not None else '…'}")
+                    return v
+
+                def mark(changed, error):
+                    field_.error = error
+                    field_.border_color = S.ACCENT if changed else S.RULE
+                return field_, get, mark
+            step = (sl.slider.max - sl.slider.min) / max(1, sl.slider.divisions)
+            lo, hi = min(sl.range[0], value), max(sl.range[1], value)
+            divisions = max(1, int(round((hi - lo) / step))) if step > 0 else None
+            text = mono(sl.fmt(value), size=12.5, text_align=ft.TextAlign.RIGHT, width=56)
+            slider = ft.Slider(min=lo, max=hi, value=value, divisions=divisions, expand=True,
+                               padding=ft.Padding.symmetric(horizontal=0, vertical=4), active_color=S.INK)
+
+            state = {"moved": False}   # untouched: the value as it is (it need not lie on the slider's steps)
+
+            def get():
+                if not state["moved"]:
+                    return value
+                v = slider.value
+                if not is_float:
+                    return int(round(v))
+                return float(round(lo + round((v - lo) / step) * step, 6)) if step > 0 else float(v)
+
+            def moved(e):
+                state["moved"] = True
+                text.value = sl.fmt(get())
+                on_change(e)
+            slider.on_change = moved
+
+            def mark(changed, error):
+                slider.active_color = S.ACCENT if changed else S.INK
+                text.color = S.ACCENT if changed else S.INK
+            return ft.Container(ft.Row([slider, text], spacing=6), width=260), get, mark
+
+        def refresh_marks(e=None):
+            errors, changed = 0, []
+            values = {}
+            for key, f in fields.items():
+                try:
+                    values[key] = f["get"]()
+                    error = None
+                except ValueError as exc:
+                    error = str(exc)
+                    errors += 1
+                is_changed = error is not None or values.get(key) != f["original"]
+                if is_changed:
+                    changed.append(key)
+                f["mark"](is_changed, error)
+                if f["label"] is not None:
+                    f["label"].weight = ft.FontWeight.W_600 if is_changed else None
+                    f["label"].color = S.ACCENT if is_changed else S.INK
+            # parameters without effect under the current choices: greyed out, as in the tabs
+            current = {**c["settings"], **values}
+            off = inactive_parameters(current, ps=True)   # program synthesis settings: scoped instead
+            for key, f in fields.items():
+                if f["disable"] is not None:
+                    f["disable"](key in off)
+                    if key in off and f["label"] is not None and key not in changed:
+                        f["label"].color = S.FAINT
+            problem_msg = ""
+            for kind, flags in kind_fields.items():   # as in the Function tab: never an empty function set
+                edits = {flag: values.get(fid) for flag, fid in flags.items()
+                         if values.get(fid) is not None and values.get(fid) != kind_preset[kind][flag]}
+                for key in kind_keys[kind]:
+                    effective = {**problem_blocks(c, key), **edits}
+                    usable = usable_flags(c, key)
+                    for group, what in ((FUNCTION_FLAGS, "function"), (synthesis.GATE_FLAGS, "logic gate")):
+                        ids = [flag for flag in group if flag in usable]
+                        if ids and not any(effective.get(flag) for flag in ids):
+                            problem_msg = f"{problem_title(key)}: at least one {what} must be selected"
+                            errors += 1
+            if "min_initial_tree_depth" in values and "max_initial_tree_depth" in values \
+                    and values["min_initial_tree_depth"] > values["max_initial_tree_depth"]:
+                problem_msg = "Min. initial depth is above the max. initial depth"
+                errors += 1
+            n = len(changed)
+            renamed = (name_field.value or "").strip() != c["label"].strip()
+            if problem_msg or errors:
+                summary.value = problem_msg or f"{errors} field{'s' if errors != 1 else ''} with an invalid value"
+            elif new:
+                summary.value = ("The current settings" if not n else
+                                 f"The current settings, {n} parameter{'s' if n != 1 else ''} changed")
+            else:
+                summary.value = ("No changes yet" if not n and not renamed else
+                                 f"{n} parameter{'s' if n != 1 else ''} changed" + ("  ·  renamed" if renamed else "")
+                                 + ("  ·  the results of this configuration are discarded on saving" if n else ""))
+            summary.color = S.ACCENT if n or errors else S.MUTED
+            save_btn.disabled = errors > 0
+            if new:
+                save_btn.content = "Add"
+            else:
+                save_btn.content = f"Save {n} change{'s' if n != 1 else ''}" if n and not errors else "Save"
+            if e is not None:
+                page.update()
+            return values, errors
+
+        def row(key, label_text, kind):
+            value = original(key)
+            label = ft.Text(label_text, size=13, color=S.INK)
+            scope = where(key) if key in SCOPED else None
+            label_box = ft.Column([label] + ([ft.Text(scope, size=11, color=S.TEAL, italic=True)] if scope else []),
+                                  spacing=0, expand=True)
+            if kind is NUMBER:
+                control, get, mark = number_control(key, value, refresh_marks)
+                disable_target = control.content.controls[0] if not expert else control
+            else:
+                if kind[0] == "operator":
+                    options = operator_options(kind[1], value)
+                else:
+                    options = [(o, o) for o in CHOICE_OPTIONS.get(kind[1]) or operators.OPTIONS[kind[1]]]
+                control = ft.Dropdown(value=value, options=[ft.DropdownOption(key=k, text=t) for k, t in options],
+                                      on_select=refresh_marks, width=260, dense=True, filled=True,
+                                      fill_color=S.PANEL, border_color=S.RULE, focused_border_color=S.INK,
+                                      border_radius=4, text_style=ft.TextStyle(size=12.5, color=S.INK),
+                                      menu_style=ft.MenuStyle(bgcolor=S.PANEL), enable_search=False)
+                get = lambda control=control: control.value
+
+                def mark(changed, error, control=control):
+                    control.border_color = S.ACCENT if changed else S.RULE
+                disable_target = control
+
+            def disable(off, target=disable_target):
+                target.disabled = off
+            fields[key] = {"get": get, "mark": mark, "disable": disable, "original": value, "label": label}
+            return hover_row(ft.Container(ft.Row([label_box, control], spacing=12,
+                                                 vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                                          padding=ft.Padding.symmetric(horizontal=8, vertical=3), border_radius=4))
+
+        name_field = ft.TextField(value=c["label"], dense=True, width=260, border_color=S.RULE,
+                                  focused_border_color=S.INK, border_radius=4, on_change=refresh_marks,
+                                  text_style=ft.TextStyle(size=13, color=S.INK, weight=ft.FontWeight.W_600))
+        body = [ft.Container(ft.Row([ft.Text("Name", size=13, color=S.INK, expand=True), name_field], spacing=12),
+                             padding=ft.Padding.symmetric(horizontal=8, vertical=3))]
+        if len(run_keys) > 1:
+            kinds = {"sr": "regression", "ps": "program synthesis", "logic": "logic"}
+            body.append(ft.Container(ft.Text(
+                "Problems of this experiment: " + ", ".join(
+                    f"{problem_title(k)} ({kinds[problems.REGISTRY[k].kind]})" for k in run_keys)
+                + ". Settings that act only on some of them say where (in blue); the function set is set for "
+                  "each kind of problem.", size=12, color=S.MUTED),
+                padding=ft.Padding.only(left=8, right=8, top=6)))
+
+        def heading(title):
+            return ft.Container(caps(title, color=S.ACCENT), padding=ft.Padding.only(left=8, top=14, bottom=4))
+        for title, items in EDITOR_SECTIONS:
+            rows = [row(key, label, kind) for key, label, kind in items if key not in hidden]
+            if rows:
+                body += [heading(title)] + rows
+        # function set: one for each kind of problem of the experiment (regression, program synthesis,
+        # Boolean), with the switches that can have an effect there (as in the Function tab); preset as the
+        # configuration runs on the problems of that kind (a dash where they differ, e.g. the gates of two
+        # logic problems). A change applies to all problems of the kind; untouched switches stay as they are
+        # on each problem.
+        kind_fields = {}   # kind -> {flag: field id}
+        kind_keys = {}     # kind -> problem keys
+        kind_preset = {}   # kind -> {flag: preset value}
+        for key in run_keys:
+            kind_keys.setdefault(problems.REGISTRY[key].kind, []).append(key)
+        kind_names = {"sr": "Regression", "ps": "Program synthesis", "logic": "Boolean"}
+        if run_keys:
+            body.append(heading("Function set"))
+        for kind in ("sr", "ps", "logic"):
+            keys = kind_keys.get(kind)
+            if not keys:
+                continue
+            each = [problem_blocks(c, k) for k in keys]
+            current = {flag: (each[0][flag] if all(b[flag] == each[0][flag] for b in each) else None)
+                       for flag in each[0]}   # None: differs between the problems
+            kind_preset[kind] = current
+            usable = set().union(*(usable_flags(c, k) for k in keys))
+            boxes = []
+            for flag, label_text in FLAG_LABELS:
+                if flag not in usable:
+                    continue
+                fid = f"{flag}@{kind}"
+                box = ft.Checkbox(label=label_text, value=current[flag], tristate=current[flag] is None,
+                                  active_color=S.INK, on_change=refresh_marks,
+                                  label_style=ft.TextStyle(size=12.5, color=S.INK))
+
+                def mark(changed, error, box=box):
+                    box.label_style = ft.TextStyle(size=12.5, color=S.ACCENT if changed else S.INK,
+                                                   weight=ft.FontWeight.W_600 if changed else None)
+                fields[fid] = {"get": lambda box=box: None if box.value is None else bool(box.value),
+                               "mark": mark, "disable": None,
+                               "original": current[flag], "label": None}
+                kind_fields.setdefault(kind, {})[flag] = fid
+                boxes.append(ft.Container(box, width=200))
+            title = f"{kind_names[kind]}  ({problem_list(keys)})"
+            body.append(ft.Container(ft.Text(title, size=12.5, color=S.TEAL, weight=ft.FontWeight.W_600),
+                                     padding=ft.Padding.only(left=8, top=8, bottom=2)))
+            body.append(ft.Container(ft.Row(boxes, wrap=True, spacing=4, run_spacing=0) if boxes else
+                                     ft.Text("No switches for these problems.", size=12, color=S.MUTED),
+                                     padding=ft.Padding.symmetric(horizontal=8)))
+        refresh_marks()
+
+        async def save(e):
+            values, errors = refresh_marks(e)
+            if errors:
+                return
+            settings = dict(c["settings"])
+            data = dict(c["data"])
+            ps_data = dict(c.get("ps_data") or {})
+            for key, value in values.items():
+                if "@" in key:
+                    continue   # function set of a problem (below)
+                if key.startswith("ps:"):   # program synthesis sizes: kept where changed
+                    if value != fields[key]["original"]:
+                        ps_data[key[3:]] = value
+                    continue
+                (data if key in config.DATA_SETTING_KEYS else settings)[key] = value
+            if ("ps:validation_set_size" in fields and "validation_set_size" not in ps_data
+                    and data["validation_set_size"] != c["data"]["validation_set_size"]):
+                # the program synthesis problems keep their validation size when that of regression changes
+                ps_data["validation_set_size"] = c["data"]["validation_set_size"]
+            settings["custom_operators"] = operators.selected(settings)
+            before = {k: problem_blocks(c, k) for k in run_keys}
+            blocks = {k: dict(v) for k, v in (c.get("blocks") or {}).items()}
+            for kind, flags in kind_fields.items():
+                wanted = {flag: values[fid] for flag, fid in flags.items()
+                          if values[fid] is not None and values[fid] != kind_preset[kind][flag]}
+                for key in kind_keys[kind]:
+                    defaults = default_blocks(dict(c, settings=settings), key)
+                    edited = {flag: v for flag, v in {**blocks.get(key, {}), **wanted}.items() if v != defaults[flag]}
+                    if edited:
+                        blocks[key] = edited
+                    else:
+                        blocks.pop(key, None)
+            changed = settings != c["settings"] or data != c["data"] or ps_data != (c.get("ps_data") or {})
+            c["settings"], c["data"], c["blocks"], c["ps_data"] = settings, data, blocks, ps_data
+            changed = changed or any(problem_blocks(c, k) != before[k] for k in run_keys)
+            if new and (name_field.value or "").strip() == c["label"].strip():
+                c["label"] = config_label(settings)   # not renamed: named after the chosen selection
+            else:
+                c["label"] = (name_field.value or "").strip() or c["label"]
+            page.pop_dialog()
+            page.update()   # close right away; the experiment view is refreshed afterwards
+            if new:
+                if exp["running"] or len(exp["configs"]) >= len(S.CATEGORICAL):
+                    return
+                use_problem_if_none(c)
+                exp["configs"].append(c)
+            if changed or new:
+                clear_results()   # the results belong to the old parameters
+            sync_exp_controls()
+            sync_exp_status()
+            await refresh_experiment()
+            if new:
+                toast(f"Added “{c['label']}”", seconds=4)
+            else:
+                toast(f"Saved “{c['label']}”" + ("  ·  its results were discarded" if changed else ""), seconds=4)
+
+        save_btn.on_click = save
+        win_h = page.window.height or page.height or 900
+        page.show_dialog(ft.AlertDialog(
+            modal=True, bgcolor=S.PANEL, shape=ft.RoundedRectangleBorder(radius=6),
+            title=ft.Column([
+                ft.Row([ft.Icon(ft.Icons.TUNE if new else ft.Icons.EDIT_OUTLINED, size=20, color=S.ACCENT),
+                        ft.Text("Add configuration" if new else "Edit configuration", size=18,
+                                weight=ft.FontWeight.W_600, color=S.INK),
+                        ft.Container(width=12, height=12, bgcolor=color, border_radius=2),
+                        ft.Text(c["label"], size=18, weight=ft.FontWeight.W_600, color=S.INK)],
+                       spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.Text(("Preset with the current settings; changes apply only to the new configuration. "
+                         if new else "Only this configuration changes; the settings in the other tabs stay as they are. ")
+                        + "Changed fields are marked; greyed-out ones have no effect with the chosen operators.",
+                        size=12.5, color=S.MUTED)], spacing=6, tight=True),
+            content=ft.Container(ft.Column(body, spacing=0, scroll=ft.ScrollMode.AUTO), width=640,
+                                 height=min(620, win_h - 250)),
+            actions=[ft.Row([summary, ft.Container(expand=True),
+                             ft.TextButton("Cancel", on_click=lambda _: page.pop_dialog(),
+                                           style=ft.ButtonStyle(color=S.INK)), save_btn],
+                            spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER)],
+            actions_alignment=ft.MainAxisAlignment.END))
 
     async def reset_experiment(e):
         """Empty the Experiments tab (configurations, problems, results); undo is offered."""
@@ -3043,53 +3764,92 @@ async def main(page: ft.Page):
     exp_script_btn = link_button(ft.Icons.CODE, "Python script", export_script)
     exp_script_btn.disabled = True
 
-    def problem_data(problem, sizes):
-        """Data of a problem for the batch, reproducible from the first seed."""
-        train, val, noise, outliers = sizes
+    def problem_data(problem, data):
+        """Training, validation and test data of a problem for the batch, reproducible from the first seed."""
         seed = config.exp_seed
-        if problem.kind != "sr":
-            try:
-                tr, te = problem.generate(train, val, seed=seed)
-            except TypeError:
-                tr, te = problem.generate(train, val)
-            return [i for i, _ in tr], [o for _, o in tr], [i for i, _ in te], [o for _, o in te]
         state = np.random.get_state()
         np.random.seed(seed)
         try:
-            return problems.make_data(problem, train, val, noise, outliers)
+            return problems.make_data_from(problem, data, seed=seed)
         finally:
             np.random.set_state(state)
 
+    def default_blocks(c, key):
+        """Function set of configuration c on problem `key` as long as it is not edited for that problem:
+        on the problem it was added on its own switches; on other problems its switches too, except the
+        program synthesis blocks and logic gates, which are set as selecting the problem in the Run tab
+        would set them."""
+        flags = {flag: bool(c["settings"].get(flag)) for flag in BLOCK_FLAGS}
+        if key == c["problem"] or key not in problems.REGISTRY:
+            return flags
+        problem = problems.REGISTRY[key]
+        origin = problems.REGISTRY.get(c["problem"])
+        if problem.kind == "ps" or (origin is not None and origin.kind == "ps"):
+            for flag in synthesis.GROUP_FLAGS:
+                flags[flag] = problem.kind == "ps"
+        if problem.kind == "logic":
+            for flag in synthesis.GATE_FLAGS:
+                flags[flag] = flag in problem.gates
+        return flags
+
+    PS_SIZE_KEYS = ("training_set_size", "validation_set_size", "test_set_size")
+
+    def has_ps_sizes(key):
+        """A program synthesis problem whose cases are generated (any number of them)."""
+        p = problems.REGISTRY.get(key)
+        return p is not None and p.kind == "ps" and not getattr(p, "dataset", False)
+
+    def ps_sizes(c, key):
+        """Data sizes of configuration c on program synthesis problem `key`: the problem's own training and
+        test sizes and the configuration's validation size, or as edited for program synthesis (c["ps_data"],
+        the same on every such problem)."""
+        p = problems.REGISTRY[key]
+        sizes = {"training_set_size": p.train_size, "validation_set_size": c["data"]["validation_set_size"],
+                 "test_set_size": p.test_size}
+        sizes.update(c.get("ps_data") or {})
+        return sizes
+
+    def problem_blocks(c, key):
+        """Function set of configuration c on problem `key`: the default, or as edited for this problem."""
+        return {**default_blocks(c, key), **(c.get("blocks") or {}).get(key, {})}
+
+    usable_cache = {}
+
+    def usable_flags(c, key):
+        """Function-set switches that can have an effect on problem `key` (as in the Function tab)."""
+        functions = repr(c["settings"].get("custom_functions"))
+        if (key, functions) not in usable_cache:
+            try:
+                usable_cache[(key, functions)] = gp.applicable_flags(dict(c["settings"],
+                                                                          problem=problems.REGISTRY[key]))
+            except Exception:
+                usable_cache[(key, functions)] = set()
+        return usable_cache[(key, functions)]
+
     def settings_for(c, key, cache):
-        """Settings of configuration c on problem `key`. On the problem it was added on, the
-        configuration keeps its building blocks; on other problems its GP parameters stay, while
-        the building blocks are set as selecting the problem in the Run tab would set them.
-        The data always come from the first seed and the data sizes (not from the Run tab, whose
-        data are drawn anew e.g. when the training size changes): configurations with the same
-        data sizes run on the same data, and the batch can be repeated."""
+        """Settings of configuration c on problem `key`: its GP parameters and data settings, and its
+        function set for this problem (problem_blocks). The data always come from the first seed and the
+        data sizes (not from the Run tab, whose data are drawn anew e.g. when the training size changes):
+        configurations with the same data sizes run on the same data, and the batch can be repeated."""
         settings = dict(c["settings"])
         problem = problems.get(key)
         if key != c["problem"]:
-            origin = problems.REGISTRY.get(c["problem"])
             settings["target_function"] = key
-            if problem.kind == "ps" or (origin is not None and origin.kind == "ps"):
-                for flag in synthesis.GROUP_FLAGS:
-                    settings[flag] = problem.kind == "ps"
-            if problem.kind == "logic":
-                for flag in synthesis.GATE_FLAGS:
-                    settings[flag] = flag in problem.gates
-        train, val, noise, outliers = c["sizes"]
-        if problem.kind == "ps" or (problem.kind == "sr" and getattr(problem, "dataset", False)):
-            train, val = problem.train_size, problem.test_size
+        settings.update(problem_blocks(c, key))
+        data = dict(c["data"])
+        if has_ps_sizes(key):
+            data.update(ps_sizes(c, key))
+        elif problem.kind == "ps" or (problem.kind == "sr" and getattr(problem, "dataset", False)):
+            data["training_set_size"], data["test_set_size"] = problem.train_size, problem.test_size
         elif problem.kind == "logic":
-            train = problem.train_size
+            data["training_set_size"] = problem.train_size
         if problem.kind != "sr" or getattr(problem, "dataset", False):
-            noise = outliers = 0.0
-        sizes = (int(train), int(val), float(noise), float(outliers))
-        if (key, sizes) not in cache:
-            cache[(key, sizes)] = problem_data(problem, sizes)
-        settings["training_X"], settings["training_y"], settings["validation_X"], settings["validation_y"] = \
-            cache[(key, sizes)]
+            data["noise_intensity"] = data["outlier_share"] = 0.0
+        frozen = (key, tuple(sorted(data.items())))
+        if frozen not in cache:
+            cache[frozen] = problem_data(problem, data)
+        (settings["training_X"], settings["training_y"], settings["validation_X"], settings["validation_y"],
+         settings["test_X"], settings["test_y"]) = cache[frozen]
         return settings
 
     def changed_exp_seed(e):
@@ -3267,6 +4027,8 @@ async def main(page: ft.Page):
             return plots.render_experiment_final(groups, labels, kind, size)
         if exp_view["mode"] == "runtime":
             return plots.render_experiment_runtime(groups, labels, size)
+        if exp_view["mode"] == "cd":
+            return plots.render_critical_difference(experiments.rank_analysis(groups, labels, kind), size)
         if exp_view["mode"] != "main":
             return plots.render_experiment_dynamics(exp_view["mode"], groups, labels, kind, exp_generations(), size)
         return plots.render_experiment_convergence(groups, labels, kind, exp_generations(), size)
@@ -3278,8 +4040,8 @@ async def main(page: ft.Page):
     exp_conv_menu = ft.PopupMenuButton(
         content=ft.Row([exp_conv_title, ft.Icon(ft.Icons.EXPAND_MORE, size=16, color=S.MUTED)], spacing=2, tight=True),
         items=[ft.PopupMenuItem(content=ft.Text(label, size=13, color=S.INK), data=key, on_click=pick_exp_view)
-               for key, label in [("main", "Compared value over generations")] + list(plots.DYNAMICS_VIEWS.items())
-               + [("runtime", plots.RUNTIME_TITLE)]],
+               for key, label in [("main", "Compared value over generations"), ("cd", plots.CD_TITLE)]
+               + list(plots.DYNAMICS_VIEWS.items()) + [("runtime", plots.RUNTIME_TITLE)]],
         tooltip="Choose what this plot shows", menu_position=ft.PopupMenuPosition.UNDER, bgcolor=S.PANEL)
 
     def exp_resized(which):
@@ -3300,9 +4062,10 @@ async def main(page: ft.Page):
         return ft.Container(t, width=width, expand=width is None)
 
     def stat_row(cells, header=False):
-        return ft.Container(ft.Row(cells, spacing=16, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                            padding=ft.Padding.symmetric(horizontal=20, vertical=7 if not header else 9),
-                            border=ft.Border(bottom=ft.BorderSide(1, S.RULE if header else S.RULE_SOFT)))
+        row = ft.Container(ft.Row(cells, spacing=16, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                           padding=ft.Padding.symmetric(horizontal=20, vertical=7 if not header else 9),
+                           border=ft.Border(bottom=ft.BorderSide(1, S.RULE if header else S.RULE_SOFT)))
+        return row if header else hover_row(row)
 
     def p_text(p):
         if not math.isfinite(p):
@@ -3436,6 +4199,7 @@ async def main(page: ft.Page):
                                  f"Success rate (95 % CI) and {metric}")
         exp_conv_title.value = (f"Median {metric} over the runs (IQR band)" if exp_view["mode"] == "main" else
                                 "Runtime per run" if exp_view["mode"] == "runtime" else
+                                f"{plots.CD_TITLE} · runs with the same seed" if exp_view["mode"] == "cd" else
                                 f"{plots.EXPERIMENT_DYNAMICS_TITLES[exp_view['mode']]} · median over the runs"
                                 if exp_view["mode"] != "blocks" else plots.EXPERIMENT_DYNAMICS_TITLES["blocks"])
         title = problem_title(exp["view"]) if exp["view"] else ""
@@ -3447,8 +4211,18 @@ async def main(page: ft.Page):
         async with exp_render_lock:
             final, conv = await asyncio.gather(asyncio.to_thread(render_experiment_plot, "exp_final"),
                                                asyncio.to_thread(render_experiment_plot, "exp_conv"))
+            overview_cd = await asyncio.to_thread(render_overview_cd) if exp_overview.visible else None
         exp_final_img.src, exp_conv_img.src = final, conv
+        if overview_cd is not None:
+            exp_overview_cd.src = overview_cd
         page.update()
+
+    def overview_ranks():
+        return experiments.rank_analysis_problems(finished_sets(), exp_labels())
+
+    def render_overview_cd():
+        """Critical difference diagram over all problems (median per problem ranked), as wide as the card."""
+        return plots.render_critical_difference(overview_ranks(), exp_sizes["overview_cd"])
 
     def finished_sets():
         """(problem title, kind, groups) of every problem with finished runs."""
@@ -3505,7 +4279,7 @@ async def main(page: ft.Page):
                           f"{len(exp['problems'])} problem{'s' if len(exp['problems']) != 1 else ''}", S.MUTED),
                  ("h2", "Configurations")]
         for i, c in enumerate(exp["configs"]):
-            lines.append(("swatch", f"{labels[i]:<22} {describe(c['settings'], keys)}",
+            lines.append(("swatch", f"{labels[i]:<22} {describe(config_view(c), keys)}",
                           S.CATEGORICAL[i % len(S.CATEGORICAL)]))
         lines.append(("h2", "Results  (pairwise: Mann-Whitney U and, for program synthesis / logic, Fisher's "
                             "exact test; Holm-corrected; α = 0.05)"))
@@ -3549,7 +4323,26 @@ async def main(page: ft.Page):
             sub.append("configurations: " + ", ".join(labels))
             sections.append((problem_title(key), "  ·  ".join(sub),
                              plots.experiment_report_plots(kind, groups, labels, generations)))
-        return plots.render_experiment_report(report_overview(), sections)
+        ranks = plots.report_ranks_section(finished_sets(), labels)
+        if ranks is not None:
+            sections.append(ranks)
+        refs = [(group, [references.text(k) for k in keys]) for group, keys in exp_reference_groups().items()]
+        return plots.render_experiment_report(report_overview(), sections, refs)
+
+    def exp_reference_groups():
+        """{group: [keys]} of the methods the finished part of the experiment used (only what was
+        chosen and switched on; the function set as on the first regression problem)."""
+        keys = [k for k in exp["problems"] if any(exp_groups(k)) and k in problems.REGISTRY]
+        sr = next((k for k in keys if problems.REGISTRY[k].kind == "sr"), None)
+        synthetic = any(problems.REGISTRY[k].kind == "sr" and not getattr(problems.REGISTRY[k], "dataset", False)
+                        for k in keys)
+        used = []
+        for c in exp["configs"]:
+            s = dict(c["settings"], outlier_share=c["data"].get("outlier_share", 0) if synthetic else 0)
+            if sr is not None:
+                s.update(problem_blocks(c, sr))
+            used.append(s)
+        return references.used(used, [problems.REGISTRY[k] for k in keys], len(exp["configs"]))
 
     async def export_pdf(e):
         await run_export("PDF report", build_report, "Save all plots as PDF",
@@ -3557,7 +4350,8 @@ async def main(page: ft.Page):
 
     async def export_zip(e):
         sets, labels, generations = finished_sets(), exp_labels(), exp_generations()
-        await run_export("ZIP with all plots", lambda: plots.experiment_plots_zip(sets, labels, generations),
+        bib = references.bibtex_file(exp_reference_groups())
+        await run_export("ZIP with all plots", lambda: plots.experiment_plots_zip(sets, labels, generations, bib),
                          "Save all plots as ZIP (PNG and PDF)", f"gpexplore_experiment_{export_stem()}_plots.zip",
                          "zip")
 
@@ -3578,11 +4372,29 @@ async def main(page: ft.Page):
                               spacing=6, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
                     padding=ft.Padding.only(left=14, right=14, top=12, bottom=10), expand=1)
 
+    exp_overview_cd = plot_image(plots.render_critical_difference(
+        experiments.friedman_ranks([], [], "problems"), exp_sizes["overview_cd"]))
+
+    def overview_cd_resized(e: ft.LayoutSizeChangeEvent):
+        size = (int(e.width), int(e.height))
+        if size[0] <= 0 or size[1] <= 0 or size == exp_sizes["overview_cd"]:
+            return
+        exp_sizes["overview_cd"] = size
+        if exp_timer["handle"] is not None:
+            exp_timer["handle"].cancel()
+        loop = asyncio.get_running_loop()
+        exp_timer["handle"] = loop.call_later(0.15, lambda: loop.create_task(refresh_experiment()))
+
     exp_overview = card(ft.Column([
         ft.Container(ft.Row([caps("Overview over all problems")], vertical_alignment=ft.CrossAxisAlignment.CENTER),
                      padding=ft.Padding.only(left=20, right=14, top=12, bottom=12),
                      border=ft.Border(bottom=ft.BorderSide(1, S.RULE))),
-        exp_overview_rows], spacing=0), padding=0)
+        exp_overview_rows,
+        ft.Container(ft.Row([caps(plots.CD_TITLE + " · median per problem ranked")]),
+                     padding=ft.Padding.only(left=20, right=14, top=14, bottom=0)),
+        ft.Container(plot_menu("overview_cd", exp_overview_cd), height=240, on_size_change=overview_cd_resized,
+                     size_change_interval=0, padding=ft.Padding.only(left=8, right=8, bottom=6))],
+        spacing=0, horizontal_alignment=ft.CrossAxisAlignment.STRETCH), padding=0)
     exp_overview.visible = False
 
     # which problem the results below belong to
@@ -3656,7 +4468,8 @@ async def main(page: ft.Page):
             card(ft.Column([
                 ft.Container(ft.Row([caps("Configurations"), ft.Container(expand=True), exp_script_btn,
                                      ft.Container(width=8), exp_reset_btn,
-                                     ft.Container(width=8), exp_add_btn],
+                                     ft.Container(width=8), exp_add_btn,
+                                     ft.Container(width=8), exp_new_btn],
                                     spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                              padding=ft.Padding.only(left=20, right=14, top=8, bottom=8),
                              border=ft.Border(bottom=ft.BorderSide(1, S.RULE))),

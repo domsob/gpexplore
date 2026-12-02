@@ -46,6 +46,12 @@ def analyticQuotient(left, right):
     return left / sqrt(1 + right * right)
 
 
+def iflte(a, b, c, d):
+    """IFLTE (Koza 1992): c if a <= b, otherwise d. All four arguments are evaluated (as for every
+    primitive), so a tree can model piecewise functions, e.g. iflte(x, 0, mul(x, x), sub(1, x))."""
+    return c if a <= b else d
+
+
 # Symbolic regression primitives on floats: (config flag, callable, arity, name).
 PRIMITIVES = [
     ("add_func", operator.add, 2, "add"),
@@ -56,6 +62,7 @@ PRIMITIVES = [
     ("neg_func", operator.neg, 1, "neg"),
     ("cos_func", math.cos, 1, "cos"),
     ("sin_func", math.sin, 1, "sin"),
+    ("iflte_func", iflte, 4, "iflte"),
 ]
 for _flag, _fn, _arity, _name in PRIMITIVES:
     synthesis.register_numeric(_name, _fn)
@@ -253,11 +260,28 @@ CROSSOVERS = ["One-point", "Leaf-biased"]
 MUTATIONS = ["Uniform (subtree)", "Node replacement", "Shrink", "Ephemeral constants", "Mixed"]
 BLOAT_CONTROLS = ["Depth limit", "Depth + size limit", "Lexicographic parsimony"]
 FITNESS_FUNCTIONS = ["MSE", "MAE", "RMSE", "MSE + linear scaling"]
+# program synthesis: how a program's outputs are measured (per case; the fitness is the mean over the cases,
+# lower is better): "Solved cases" counts the unsolved cases (the default), the others how far off it is
+PS_FITNESS_FUNCTIONS = ["Solved cases", "Mean error", "Mean squared error"]
+PS_FITNESS_DEFAULT = "Solved cases"
+
+
+def ps_case_errors(errors, metric):
+    """Per-case errors of a program synthesis run under `metric` (PS_FITNESS_FUNCTIONS), from the
+    PSB1-style errors (synthesis.case_error): 0 / 1 (solved or not), as they are, or squared. A solved
+    case has error 0 under every metric."""
+    if metric == "Solved cases":
+        return (errors != 0).astype(float)
+    if metric == "Mean squared error":
+        return np.minimum(errors * errors, 1e30)
+    return errors
 FITNESS_TITLES = {"MSE": "Mean squared error", "MAE": "Mean absolute error", "RMSE": "Root mean squared error",
                   "MSE + linear scaling": "Mean squared error (linearly scaled)"}
 
 # Order: the standard method, the lexicase family (plain and ε, then with random
-# and informed down-sampling, then ROIDS), finally the baselines.
+# and informed down-sampling, then ROIDS), finally the baselines. "ROIDS" is the method of the
+# paper (ROIDS down-sample + tournament); the ROIDS down-sampling alone works with any other
+# method through the down-sampling setting (downsampling="ROIDS").
 SELECTION_METHODS = [
     ("Tournament", "Tournament"),
     ("Double tournament", "Double tournament (Luke & Panait)"),
@@ -421,7 +445,8 @@ class Selector:
         self.parsimony_size = settings.get("parsimony_size", config.DEFAULTS["parsimony_size"])
         self.fitness_first = settings.get("double_tournament_order", "Fitness first") == "Fitness first"
         self.lexicase_epsilon = settings.get("lexicase_epsilon", config.DEFAULTS["lexicase_epsilon"])
-        self.downsampling = settings.get("downsampling", "None")   # for methods without their own
+        # for methods without their own: "None" | "Random" | "Informed" | "ROIDS"
+        self.downsampling = settings.get("downsampling", "None")
         self.use_numba = bool(settings.get("numba_acceleration", False))
         # fitness of an individual on some training cases (set by the run to match the fitness function)
         self.case_fitness = lambda ind, cases: float(np.mean(ind.errors[cases]))
@@ -533,7 +558,7 @@ class Selector:
 
     def _select(self, population, k):
         # the method may change between generations (adaptive control): no stale down-sample, and
-        # outliers only in generations selected by ROIDS
+        # outliers only in generations selected with ROIDS (method or down-sampling)
         self.last_downsample = self.outliers = None
         if self.method == "ROIDS":
             return self._roids(population, k)
@@ -549,10 +574,13 @@ class Selector:
         custom = self._custom_selection(self.method)
         if self.downsampling == "None" or self.method == "Random":
             return self._on_all_cases(population, k, custom)
-        # any other method on a (random or informed) down-sample: it sees each individual only
+        # any other method on a (random, informed or ROIDS) down-sample: it sees each individual only
         # through the down-sampled cases (fitness and errors on them)
         errors = np.array([ind.errors for ind in population])
-        cases = self._downsample(errors, self.downsampling, "solve" if self.method == "Lexicase" else "euclidean")
+        if self.downsampling == "ROIDS":
+            cases = self._roids_downsample(errors)
+        else:
+            cases = self._downsample(errors, self.downsampling, "solve" if self.method == "Lexicase" else "euclidean")
         self.last_downsample = cases
         views = [CaseView(ind, cases, self.case_fitness(ind, cases)) for ind in population]
         return [view.individual for view in self._on_all_cases(views, k, custom)]
@@ -608,20 +636,19 @@ class Selector:
         }[self.method]
         return simple(population, k)
 
-    def _roids(self, population, k):
-        """Robust outlier-aware informed down-sampling (Geiger et al. 2026, Alg. 1)
-        followed by tournament selection on the down-sample.
+    def _roids_downsample(self, errors):
+        """Robust outlier-aware informed down-sampling (Geiger et al. 2026, Alg. 1), the down-sampling
+        alone (selection method "ROIDS", or downsampling="ROIDS" with any other method).
 
         Every k generations: sample s·|P| parents, take each case's mean error over
         them, drop the γ·|T| cases with the highest mean error as outliers and
         compute case distances on the rest. Every generation: farthest-first
         traversal over the remaining cases builds a down-sample of size d·|T|.
         """
-        errors = np.array([ind.errors for ind in population])
         n_cases = errors.shape[1]
-        if self._stale("roids") or self.kept is None:
-            n_parents = min(len(population), max(2, int(round(self.parent_rate * len(population)))))
-            sample = errors[self.rng.choice(len(population), size=n_parents, replace=False)]
+        if self._stale("roids") or self.kept is None or self.kept.max(initial=-1) >= n_cases:
+            n_parents = min(len(errors), max(2, int(round(self.parent_rate * len(errors)))))
+            sample = errors[self.rng.choice(len(errors), size=n_parents, replace=False)]
             n_out = min(n_cases - 1, int(round(self.outlier_rate * n_cases)))
             order = np.argsort(sample.mean(axis=0))          # ascending mean error per case
             self.kept = np.sort(order[:n_cases - n_out])
@@ -630,8 +657,14 @@ class Selector:
         self.outliers = self.excluded
         ds_size = max(1, int(round(self.ds_rate * n_cases)))
         cases = self.kept[farthest_first_traversal(self.distances, ds_size, self.rng)]
-        self.last_downsample = cases
         self.distance_age += 1
+        return cases
+
+    def _roids(self, population, k):
+        """ROIDS as in the paper: the ROIDS down-sample followed by tournament selection on it."""
+        errors = np.array([ind.errors for ind in population])
+        cases = self._roids_downsample(errors)
+        self.last_downsample = cases
         self.selections += 1
         chosen = tournament_on_cases(errors, k, cases, self.tourn_size, self.rng)
         if self.parsimony:   # ties in down-sample fitness: smaller tree wins
@@ -701,7 +734,7 @@ def _aggregate(errors, metric):
 def _predict(func, problem, data=None, scale=(0.0, 1.0)):
     a, b = scale
     if getattr(problem, "dataset", False):
-        # data sets: predictions on the training and on the validation rows
+        # data sets: predictions on the training and on the test rows
         def run(rows):
             out = np.empty(len(rows))
             for i, row in enumerate(rows):
@@ -782,10 +815,15 @@ def _finite_mean(values):
 class Snapshot:
     state: str                     # "running" | "paused" | "finished" | "stopped" | "error"
     generations: int               # planned number of generations
+    # per generation, of the population (avg_*: training and validation) and of the best individual so
+    # far (best_*: training, validation and test). The best individual is the one with the best
+    # validation value over all generations; only it is evaluated on the test set (the test set never
+    # takes part in any choice), so there is no population average on the test set.
     avg_training: list = field(default_factory=list)
     avg_validation: list = field(default_factory=list)
     best_training: list = field(default_factory=list)
     best_validation: list = field(default_factory=list)
+    best_test: list = field(default_factory=list)
     best_expression: str = ""
     best_size: int = 0
     best_depth: int = 0
@@ -832,12 +870,8 @@ class GPRun:
         self._stopped = False
         self._state = "paused" if start_paused else "running"
         self._error = ""
-        self._history = {
-            "avg_training": [],
-            "avg_validation": [],
-            "best_training": [],
-            "best_validation": [],
-        }
+        self._history = {key: [] for key in ("avg_training", "avg_validation",
+                                             "best_training", "best_validation", "best_test")}
         # One record per generation (best individual, plot data), so the UI can
         # show any earlier generation again (generation slider).
         self._records = []
@@ -897,6 +931,7 @@ class GPRun:
                 avg_validation=list(self._history["avg_validation"][:g]),
                 best_training=list(self._history["best_training"][:g]),
                 best_validation=list(self._history["best_validation"][:g]),
+                best_test=list(self._history["best_test"][:g]),
                 best_expression=rec.get("expression", ""),
                 best_size=rec.get("size", 0),
                 best_depth=rec.get("depth", 0),
@@ -1008,50 +1043,51 @@ class GPRun:
             "params": extra.get("params"),   # parameter values used for this generation
         }
 
-    def _record(self, population, hof, validation_fitness, downsample, outliers=None, extra=None):
+    def _record(self, population, downsample, outliers=None, extra=None):
+        """Values and plot data of one generation. The best individual (self._best) is the one with the
+        best validation value so far; its test value is only reported."""
         problem = self.settings["problem"]
+        best = self._best
         cases = (None, None, None)
         if problem.kind != "sr":
-            # Program synthesis: the curves show % of cases solved, and the best program
-            # is the one solving the most training cases (ties: lower mean error).
-            best = self._best_program
+            # Program synthesis / logic: % of cases solved; the best program is the one solving the most
+            # validation cases (ties: more training cases, then lower validation error).
             solved_matrix = np.array([ind.errors for ind in population]) == 0
             share = solved_matrix.mean(axis=0)
             avg_training = 100.0 * float(share.mean())
-            avg_validation = 100.0 * float(np.mean([self._test_sample_solved(ind) for ind in population]))
+            val_solved = [100.0 * float(np.mean(self._val_errors(ind) == 0)) for ind in population]
+            avg_validation = float(np.mean(val_solved))
             test_errors = self._test_errors(best)
             best_solved = np.asarray(best.errors) == 0
             best_training = 100.0 * float(best_solved.mean())
-            best_validation = 100.0 * float(np.mean(test_errors == 0))
+            best_validation = 100.0 * float(np.mean(self._val_errors(best) == 0))
+            best_test = 100.0 * float(np.mean(test_errors == 0))
             prediction = None
             solved = (best_solved, int(np.sum(test_errors == 0)))
             cases = (share, self._outputs(best), np.asarray(best.errors))
+            train_metric = [100.0 * float(np.mean(ind.errors == 0)) for ind in population]
+            val_metric = val_solved
         else:
-            best = hof[0]
-            avg_training = _finite_mean([ind.fitness.values[0] for ind in population])
-            avg_validation = _finite_mean([validation_fitness(ind) for ind in population])
+            train_metric = [ind.fitness.values[0] for ind in population]
+            val_metric = [self._validation_fitness(ind) for ind in population]
+            avg_training = _finite_mean(train_metric)
+            avg_validation = _finite_mean(val_metric)
             best_training = best.fitness.values[0]
-            best_validation = validation_fitness(best)
+            best_validation = self._validation_fitness(best)
+            best_test = self._test_fitness(best)
             prediction = _predict(self._toolbox.compile(expr=best), problem,
-                                  (self.settings["training_X"], self.settings["validation_X"]),
+                                  (self.settings["training_X"], self.settings["test_X"]),
                                   getattr(best, "scale", (0.0, 1.0)))
             solved = (None, 0)
-        if problem.kind == "sr":
-            train_metric = [ind.fitness.values[0] for ind in population]
-            val_metric = [validation_fitness(ind) for ind in population]
-        else:
-            train_metric = [100.0 * float(np.mean(ind.errors == 0)) for ind in population]
-            val_metric = ([100.0 * self._test_sample_solved(ind) for ind in population]
-                          if problem.kind == "ps" else train_metric)
         dynamics = self._dynamics(population, train_metric, extra or {})
         browser = None if self.headless else [
             (self._text_of(ind), t, v, len(ind), ind.height, getattr(ind, "uid", None))
             for ind, t, v in zip(population, train_metric, val_metric)]
         with self._cond:
-            self._history["avg_training"].append(avg_training)
-            self._history["avg_validation"].append(avg_validation)
-            self._history["best_training"].append(best_training)
-            self._history["best_validation"].append(best_validation)
+            for key, value in (("avg_training", avg_training), ("avg_validation", avg_validation),
+                               ("best_training", best_training),
+                               ("best_validation", best_validation), ("best_test", best_test)):
+                self._history[key].append(value)
             self._records.append({
                 "expression": self._text_of(best), "size": len(best), "depth": best.height,
                 "prediction": prediction, "nodes": _tree_nodes(best, self._variables),
@@ -1093,8 +1129,9 @@ class GPRun:
         toolbox.register("compile", compile_individual, pset=pset)
 
         train_X, train_y = s["training_X"], s["training_y"]
-        val_X, val_y = s["validation_X"], s["validation_y"]
-        val_cache = {}
+        val_X, val_y = s["validation_X"], s["validation_y"]   # chooses the best individual
+        test_X, test_y = s["test_X"], s["test_y"]             # only reported
+        val_cache, test_cache = {}, {}
 
         # Deep-tree acceleration (deep.py) for symbolic regression; off: evaluation as in DEAP.
         deep_wanted = bool(s.get("deep_acceleration", True))
@@ -1114,7 +1151,8 @@ class GPRun:
         if problem.kind == "sr" and s.get("numba_acceleration") and fast.AVAILABLE:
             arg_index = {name: i for i, name in enumerate(pset.arguments)}
             n_args = len(pset.arguments)
-            arrays = {id(X): np.asarray(X, dtype=np.float64).reshape(len(X), n_args) for X in (train_X, val_X)}
+            arrays = {id(X): np.asarray(X, dtype=np.float64).reshape(len(X), n_args)
+                      for X in (train_X, val_X, test_X)}
 
             def outputs_on(individual, X):
                 """Outputs on all rows of X: by the compiled interpreter if the tree has only
@@ -1130,13 +1168,13 @@ class GPRun:
         if problem.kind != "sr":
             arg_names = pset.arguments
             ret = problem.ret
-            # Population averages on the test set use a fixed sample of test cases
-            # (program execution is slow in Python); the best individual is always
-            # evaluated on the full test set.
-            sample_idx = random.Random(0).sample(range(len(val_y)), min(200, len(val_y)))
-            val_sample = [(val_X[i], val_y[i]) for i in sample_idx]
+            # Every individual is evaluated on the full validation set (it chooses the best); only the
+            # best individual is evaluated on the (full) test set.
             train_cases = list(zip(train_X, train_y))
-            all_test = list(zip(val_X, val_y))
+            val_cases = list(zip(val_X, val_y))
+            all_test = list(zip(test_X, test_y))
+            same_validation = problem.kind == "logic"   # the full truth table is all there is
+            ps_metric = s.get("synthesis_fitness", PS_FITNESS_DEFAULT) if problem.kind == "ps" else "Mean error"
 
             def case_errors(individual, cases):
                 func = synthesis.compile_tree(individual, arg_names)
@@ -1146,7 +1184,7 @@ class GPRun:
                         out[i] = synthesis.case_error(ret, func(*inputs), want)
                     except Exception:  # crash or step limit
                         out[i] = synthesis.failure_error(ret, want)
-                return out
+                return ps_case_errors(out, ps_metric)
 
             train_cache = {}
 
@@ -1163,14 +1201,25 @@ class GPRun:
                 individual.errors = errors
                 return (float(errors.mean()),)
 
-            def validation_fitness(individual):
-                return float(sample_errors(individual).mean())
-
-            def sample_errors(individual):
+            def validation_errors(individual):
+                if same_validation:
+                    return np.asarray(individual.errors)
                 key = text_of(individual)
                 if key not in val_cache:
-                    val_cache[key] = case_errors(individual, val_sample)
+                    val_cache[key] = case_errors(individual, val_cases)
                 return val_cache[key]
+
+            def validation_fitness(individual):
+                return float(validation_errors(individual).mean())
+
+            def test_errors(individual):
+                key = text_of(individual)
+                if key not in test_cache:
+                    test_cache[key] = case_errors(individual, all_test)
+                return test_cache[key]
+
+            def test_fitness(individual):
+                return float(test_errors(individual).mean())
 
             def outputs(individual):
                 func = synthesis.compile_tree(individual, arg_names)
@@ -1182,8 +1231,8 @@ class GPRun:
                         result.append("error")
                 return result
 
-            self._test_errors = lambda individual: case_errors(individual, all_test)
-            self._test_sample_solved = lambda individual: float(np.mean(sample_errors(individual) == 0))
+            self._val_errors = validation_errors
+            self._test_errors = test_errors
             self._outputs = outputs
         else:
             metric = s.get("fitness_function", "MSE")
@@ -1199,16 +1248,16 @@ class GPRun:
                     operators.fail("fitness", name, f"must return a number (got {value!r}).")
                 return value if math.isfinite(value) else math.inf
 
-            deep_eval = (deep.DeepEvaluator(pset, {"train": train_X, "val": val_X}, s.get("numba_acceleration"))
-                         if deep_wanted else None)
+            deep_eval = (deep.DeepEvaluator(pset, {"train": train_X, "val": val_X, "test": test_X},
+                                            s.get("numba_acceleration")) if deep_wanted else None)
             self._deep_eval = deep_eval
 
             def training_outputs(individual):
-                """Outputs on the training data; in the deep-tree mode also those on the validation
-                data (kept on the individual), incrementally from the parent if there is one."""
+                """Outputs on the training data; in the deep-tree mode also those on the validation and
+                test data (kept on the individual), incrementally from the parent if there is one."""
                 parent = getattr(individual, "parent", None)
                 individual.parent = None
-                individual.deep_out = individual.val_fit = individual.text = None
+                individual.deep_out = individual.val_fit = individual.test_fit = individual.text = None
                 if deep_state["on"]:
                     result = deep_eval.outputs(individual, parent)
                     if result is not None:
@@ -1232,22 +1281,35 @@ class GPRun:
                 individual.errors = np.minimum(errors, 1e30)
                 return (_aggregate(errors, metric),)
 
-            def validation_fitness(individual):
+            holdout_sets = {"val": (val_X, val_y, val_cache), "test": (test_X, test_y, test_cache)}
+
+            def holdout_fitness(individual, which):
+                """Fitness on the validation ("val") or test ("test") data, measured like the training
+                fitness (with the training data's linear scaling)."""
+                X, y, cache = holdout_sets[which]
                 scale = getattr(individual, "scale", (0.0, 1.0))
                 deep_out = getattr(individual, "deep_out", None)
-                if deep_out is not None:   # validation outputs already known (deep-tree mode)
-                    if getattr(individual, "val_fit", None) is None:
-                        outputs = deep_out["val"]
-                        individual.val_fit = (custom_value(outputs, val_y) if custom_fitness is not None else
-                                              _aggregate(_case_errors(outputs, val_y, metric, scale), metric))
-                    return individual.val_fit
+                attr = which + "_fit"
+                if deep_out is not None:   # outputs already known (deep-tree mode)
+                    if getattr(individual, attr, None) is None:
+                        outputs = deep_out[which]
+                        setattr(individual, attr, custom_value(outputs, y) if custom_fitness is not None else
+                                _aggregate(_case_errors(outputs, y, metric, scale), metric))
+                    return getattr(individual, attr)
                 key = (text_of(individual), scale)
-                if key not in val_cache:
-                    outputs = outputs_on(individual, val_X)
-                    val_cache[key] = (custom_value(outputs, val_y) if custom_fitness is not None else
-                                      _aggregate(_case_errors(outputs, val_y, metric, scale), metric))
-                return val_cache[key]
+                if key not in cache:
+                    outputs = outputs_on(individual, X)
+                    cache[key] = (custom_value(outputs, y) if custom_fitness is not None else
+                                  _aggregate(_case_errors(outputs, y, metric, scale), metric))
+                return cache[key]
 
+            def validation_fitness(individual):
+                return holdout_fitness(individual, "val")
+
+            def test_fitness(individual):
+                return holdout_fitness(individual, "test")
+
+        self._validation_fitness, self._test_fitness = validation_fitness, test_fitness
         selector = Selector(s)
         if problem.kind == "sr":   # fitness on a down-sample, measured like on all cases
             targets = np.asarray(train_y, dtype=float)
@@ -1405,16 +1467,24 @@ class GPRun:
             population = [as_tree("initialization", init_name, t) for t in trees]
         else:
             population = toolbox.population(n=s["population_size"])
-        hof = tools.HallOfFame(1)
-        self._best_program, best_key = None, None
+        hof = tools.HallOfFame(1)   # best on the training data (dynamic depth limit)
+        self._best, best_key = None, None
 
         def update_best(individuals):
-            """Program synthesis: most solved training cases, ties by lower mean error."""
+            """The best individual of the run, chosen on the validation set over all generations (for
+            every selection method, with or without down-sampling). Regression: lowest validation error,
+            ties by lower training error. Program synthesis / logic: most solved validation cases, ties by
+            more solved training cases, then lower validation error. The test set plays no part."""
             nonlocal best_key
             for ind in individuals:
-                key = (int(np.sum(ind.errors == 0)), -ind.fitness.values[0])
+                if problem.kind == "sr":
+                    key = (-validation_fitness(ind), -ind.fitness.values[0])
+                else:
+                    val_errors = self._val_errors(ind)
+                    key = (int(np.sum(val_errors == 0)), int(np.sum(np.asarray(ind.errors) == 0)),
+                           -float(np.mean(val_errors)), -ind.fitness.values[0])
                 if best_key is None or key > best_key:
-                    best_key, self._best_program = key, toolbox.clone(ind)
+                    best_key, self._best = key, toolbox.clone(ind)
 
         track = not self.headless   # genealogy for the ancestry view
         uids = itertools.count(1)
@@ -1434,9 +1504,8 @@ class GPRun:
                 ind.uid, ind.parents, ind.op = next(uids), (), "init"
             remember(population, 1)
         hof.update(population)
-        if problem.kind != "sr":
-            update_best(population)
-        self._record(population, hof, validation_fitness, None)   # no parameters act on the initial population
+        update_best(population)
+        self._record(population, None)   # no parameters act on the initial population
 
         start_values = dict(live)
         control_history = []
@@ -1583,9 +1652,9 @@ class GPRun:
 
             offspring = elites + offspring
             hof.update(offspring)
-            if problem.kind != "sr":
-                update_best(offspring)
+            update_best(offspring)
             population[:] = offspring
             if len(val_cache) > 50_000:
                 val_cache.clear()
-            self._record(population, hof, validation_fitness, selector.last_downsample, selector.outliers, extra)
+                test_cache.clear()
+            self._record(population, selector.last_downsample, selector.outliers, extra)

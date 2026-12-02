@@ -44,18 +44,19 @@ def run_one(job):
     run._run()
     snap = run.snapshot()
     kind = settings["problem"].kind
-    final_train = snap.best_training[-1] if snap.best_training else math.nan
-    final_valid = snap.best_validation[-1] if snap.best_validation else math.nan
+    # the best individual of the run is chosen on the validation set; its test value is the result
+    last = lambda values: values[-1] if values else math.nan
+    final_train, final_valid, final_test = last(snap.best_training), last(snap.best_validation), last(snap.best_test)
     if kind == "logic":
         success = final_train >= 100.0 - 1e-9
     elif kind == "ps":
-        success = final_valid >= 100.0 - 1e-9
+        success = final_test >= 100.0 - 1e-9
     else:
         success = None
     return {
-        "seed": seed, "seconds": time.time() - started, "state": snap.state, "error": snap.error,
-        "train": list(snap.best_training), "valid": list(snap.best_validation),
-        "final_train": final_train, "final_valid": final_valid, "success": success,
+        "seed": seed, "kind": kind, "seconds": time.time() - started, "state": snap.state, "error": snap.error,
+        "train": list(snap.best_training), "valid": list(snap.best_validation), "test": list(snap.best_test),
+        "final_train": final_train, "final_valid": final_valid, "final_test": final_test, "success": success,
         "size": snap.best_size, "expression": snap.best_expression,
         "avg_train": list(snap.avg_training), "avg_valid": list(snap.avg_validation),
         "dynamics": list(snap.dynamics or []),
@@ -74,7 +75,7 @@ def job_settings(settings):
 
 QUANTILES = ("p10", "p25", "median", "p75", "p90")
 SERIES_COLUMNS = (
-    ["best_training", "best_validation", "avg_training", "avg_validation"]
+    ["best_training", "best_validation", "best_test", "avg_training", "avg_validation", "gap_best"]
     + [f"fitness_{q}" for q in QUANTILES]
     + [f"size_{q}" for q in QUANTILES] + ["size_max"]
     + [f"depth_{q}" for q in QUANTILES] + ["depth_max"]
@@ -83,11 +84,25 @@ SERIES_COLUMNS = (
     + [f"param_{key}" for key in operators.SWITCHABLE + list(operators.CONTROLLABLE)]
 )
 CHOICE_COLUMNS = {f"param_{key}" for key in operators.SWITCHABLE}   # names (text), not numbers
-CARRIED = ("best_training", "best_validation")   # the best found so far stays when a run ends early
+CARRIED = ("best_training", "best_validation", "best_test", "gap_best")   # the best found so far stays when a run ends early
 
 
 def _f(v):
     return math.nan if v is None else float(v)
+
+
+def generalization_gap(train, test, kind):
+    """Generalization gap per generation, positive where the individual is worse on unseen data:
+    regression test error − training error, program synthesis % training cases solved − % test cases
+    solved. Boolean problems have no separate test set (the full truth table): no gap (NaN)."""
+    n = min(len(train), len(test))
+    if kind == "logic" or not n:
+        return [math.nan] * len(train)
+    a = np.asarray(train[:n], dtype=float)
+    b = np.asarray(test[:n], dtype=float)
+    with np.errstate(invalid="ignore"):
+        gap = (b - a) if kind == "sr" else (a - b)
+    return [float(v) if np.isfinite(v) else math.nan for v in gap]
 
 
 def _effect_share(counts, k):
@@ -102,8 +117,11 @@ def run_series(r):
         return cached
     dyn = r.get("dynamics") or []
     s = {"best_training": [_f(v) for v in r["train"]], "best_validation": [_f(v) for v in r["valid"]],
+         "best_test": [_f(v) for v in r.get("test", [])],
          "avg_training": [_f(v) for v in r.get("avg_train", [])],
          "avg_validation": [_f(v) for v in r.get("avg_valid", [])]}
+    kind = r.get("kind", "sr")
+    s["gap_best"] = generalization_gap(s["best_training"], s["best_test"], kind)
     for key in ("fitness", "size", "depth"):
         for i, q in enumerate(QUANTILES):
             s[f"{key}_{q}"] = [_f(d[key][i]) for d in dyn]
@@ -159,7 +177,7 @@ def series_matrix(results, column, length):
 
 
 def success_column(kind):
-    return "best_training" if kind == "logic" else "best_validation"
+    return "best_training" if kind == "logic" else "best_test"
 
 
 # --------------------------------------------------------------------------
@@ -169,7 +187,7 @@ def success_column(kind):
 def primary_metric(kind):
     """(name, higher is better) of the value compared between configurations."""
     if kind == "sr":
-        return "validation error", False
+        return "test error", False
     if kind == "ps":
         return "test cases solved (%)", True
     return "truth-table rows correct (%)", True
@@ -179,7 +197,7 @@ EXACT = 1e-10   # regression errors below this are exact solutions (floating-poi
 
 
 def final_values(results, kind):
-    key = "final_train" if kind == "logic" else "final_valid"
+    key = "final_train" if kind == "logic" else "final_test"
     values = np.array([r[key] for r in results], dtype=float)
     if kind == "sr":
         values[np.abs(values) < EXACT] = 0.0   # so that exact solutions tie in the rank tests
@@ -252,7 +270,7 @@ def _quantiles(v, qs):
 def analyse(groups, labels, kind):
     """groups: list (per configuration) of run result dicts.
 
-    Final values: validation error (regression; an infinite error counts as the worst value,
+    Final values: test error of the run's best individual, which is chosen on the validation set (regression; an infinite error counts as the worst value,
     it is kept in the rank tests), % test cases solved (program synthesis) or % truth-table
     rows correct (logic). Pairwise Mann-Whitney U tests (two-sided) with Vargha-Delaney A12;
     for program synthesis and logic additionally Fisher's exact test on the success rates.
@@ -316,6 +334,84 @@ def analyse(groups, labels, kind):
 
 
 ALPHA = 0.05
+
+
+# --------------------------------------------------------------------------
+# Ranks: Friedman test and critical difference (Demšar 2006)
+# --------------------------------------------------------------------------
+
+@dataclass
+class Ranks:
+    labels: list                  # configurations, in their original order
+    mean_ranks: list              # mean rank per configuration (1 = best)
+    blocks: int                   # number of blocks (paired runs or problems) the ranks come from
+    block_name: str               # "runs" or "problems"
+    cd: float = math.nan          # critical difference (Nemenyi, ALPHA)
+    chi2: float = math.nan        # Friedman statistic (tie-corrected) ...
+    p: float = math.nan           # ... and its p value
+
+
+def friedman_ranks(matrix, labels, block_name, alpha=ALPHA):
+    """Ranks of k configurations over N blocks (rows of `matrix`, lower is better; ties share the
+    mean rank). Friedman test with tie correction and the critical difference of the Nemenyi test:
+    two configurations differ significantly if their mean ranks differ by at least
+    CD = q_α · sqrt(k (k + 1) / (6 N)) (Demšar 2006, JMLR 7)."""
+    m = np.asarray(matrix, dtype=float)
+    k = len(labels)
+    m = m[~np.isnan(m).any(axis=1)] if m.size else np.empty((0, k))
+    n = len(m)
+    out = Ranks(list(labels), [math.nan] * k, n, block_name)
+    if n == 0 or k < 2:
+        return out
+    ranks = np.vstack([stats.rankdata(row) for row in m])   # inf is ranked last, as the worst value
+    out.mean_ranks = [float(v) for v in ranks.mean(axis=0)]
+    q = float(stats.studentized_range.ppf(1 - alpha, k, np.inf)) / math.sqrt(2)
+    out.cd = q * math.sqrt(k * (k + 1) / (6.0 * n))
+    rank_sums = ranks.sum(axis=0)
+    chi2 = 12.0 / (n * k * (k + 1)) * float(np.sum(rank_sums ** 2)) - 3.0 * n * (k + 1)
+    ties = 0.0
+    for row in m:
+        _, counts = np.unique(row, return_counts=True)
+        ties += float(np.sum(counts ** 3 - counts))
+    denom = 1.0 - ties / (n * k * (k * k - 1))
+    if denom <= 1e-12:      # every block is one big tie: no difference at all
+        out.chi2, out.p = 0.0, 1.0
+    else:
+        out.chi2 = max(0.0, chi2 / denom)
+        out.p = float(stats.chi2.sf(out.chi2, k - 1))
+    return out
+
+
+def rank_analysis(groups, labels, kind):
+    """Ranks of the configurations on one problem. Run r of every configuration uses the same seed,
+    so the runs with the same seed form a block; seeds without a usable value in every configuration
+    are left out."""
+    higher = primary_metric(kind)[1]
+    by_seed = []
+    for g in groups:
+        values = final_values(g, kind)
+        by_seed.append({r["seed"]: v for r, v in zip(g, values)})
+    seeds = sorted(set.intersection(*(set(d) for d in by_seed))) if by_seed else []
+    matrix = [[(-1 if higher else 1) * d[seed] for d in by_seed] for seed in seeds]
+    return friedman_ranks(np.array(matrix, dtype=float).reshape(len(seeds), len(groups)), labels, "runs")
+
+
+def rank_analysis_problems(sets, labels):
+    """Ranks of the configurations over several problems (the classic use of the critical difference
+    diagram): per problem the median final value of each configuration is ranked.
+    sets: list of (problem name, kind, groups)."""
+    matrix = []
+    for _, kind, groups in sets:
+        if len(groups) != len(labels) or not all(groups):
+            continue
+        higher = primary_metric(kind)[1]
+        medians = []
+        for g in groups:
+            v = final_values(g, kind)
+            v = v[~np.isnan(v)]
+            medians.append(_quantiles(v, [50])[0] if len(v) else math.nan)
+        matrix.append([(-1 if higher else 1) * v for v in medians])
+    return friedman_ranks(np.array(matrix, dtype=float).reshape(len(matrix), len(labels)), labels, "problems")
 
 
 def _verdict(pair, kind):
@@ -432,8 +528,9 @@ def _literal(code):
 def python_script(configs, problem_keys, runs, seed, file_stem="experiment"):
     """A Python script that runs this experiment with gpexplore's API: same configurations,
     problems, runs and seeds, hence the same results as in the app. `configs` are the app's
-    configurations (label, settings, problem, sizes). Custom problems, operators and functions
-    are embedded, so the script needs only the GPExplore code."""
+    configurations (label, settings, problem, data: the data settings, config.DATA_SETTING_KEYS, blocks: the
+    function set per problem where edited, ps_data: data sizes on program synthesis problems). Custom
+    problems, operators and functions are embedded, so the script needs only the GPExplore code."""
     import datetime
     import json
     import config
@@ -468,9 +565,7 @@ def python_script(configs, problem_keys, runs, seed, file_stem="experiment"):
     lines = []
     for c in configs:
         s = c["settings"]
-        train, val, noise, outliers = c["sizes"]
-        values = dict(s, training_set_size=train, validation_set_size=val, noise_intensity=noise,
-                      outlier_share=outliers)
+        values = dict(s, **c["data"])
         baseline = gpx.settings(c["problem"], data_seed=seed)
         # differences from the defaults (they also apply on other problems) and from what the
         # problem sets itself (e.g. a building block switched off)
@@ -481,6 +576,11 @@ def python_script(configs, problem_keys, runs, seed, file_stem="experiment"):
             names = [operators.check_function(area, code)[0]
                      for area, codes in (s.get("custom_functions") or {}).items() for code in codes]
             args.append(f"functions={names!r}")
+        blocks = {name_of(k): flags for k, flags in (c.get("blocks") or {}).items() if k in keys and flags}
+        if blocks:   # the function set edited for single problems
+            args.append(f"blocks={blocks!r}")
+        if c.get("ps_data"):   # data sizes on the program synthesis problems
+            args.append(f"ps_data={dict(c['ps_data'])!r}")
         args += [f"{k}={v!r}" for k, v in params.items()]
         lines.append("    exp.add(" + (",\n            ".join(args)) + ")")
 

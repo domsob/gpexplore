@@ -9,8 +9,16 @@ APP_VERSION = "0.2"
 target_function = "x**4 + x**3 + x**2 + x"
 training_set_size = 50
 noise_intensity = 0.0
-validation_set_size = 200
 outlier_share = 0.0   # share of training points turned into outliers (for ROIDS)
+# Validation set: chooses the best individual of a run (the individual with the lowest validation error
+# over all generations). How it is made depends on where the data come from: synthetic benchmarks generate
+# validation_set_size cases of their own, drawn like the training data (same noise and outliers); imported
+# data sets hold out validation_share of their training rows.
+validation_set_size = 50
+validation_share = 0.25
+# Test set: only reports how well the chosen best individual generalizes (never used for any choice);
+# symbolic regression: noise-free targets on a grid slightly wider than the training range.
+test_set_size = 200
 
 # Evolution
 generations = 50
@@ -27,6 +35,7 @@ analyticQuotient_func = True
 neg_func = True
 sin_func = True
 cos_func = True
+iflte_func = False   # iflte(a, b, c, d) = c if a <= b else d (Koza's IFLTE), for piecewise functions
 int101_erc = True
 
 # Program synthesis building blocks (synthesis.GROUPS); off by default and
@@ -65,11 +74,12 @@ lexicase_epsilon = 0.1
 # Geiger et al. (2023, 2024) and Boldi et al. (2024): d = 0.1, s = 0.01, k = 10.
 ds_rate = 0.1
 # Down-sampling for the selection methods without one of their own (tournament, lexicase, …):
-# "None" | "Random" | "Informed"
+# "None" | "Random" | "Informed" | "ROIDS" (informed, without the γ·|T| cases of highest error)
 downsampling = "None"
 parent_sampling_rate = 0.01
 distance_interval = 10
-# ROIDS (Geiger et al. 2026): share γ of cases excluded as outliers, default 0.05.
+# ROIDS (Geiger et al. 2026): share γ of cases excluded as outliers, default 0.05
+# (selection method "ROIDS" and downsampling = "ROIDS").
 outlier_rate = 0.05
 # Batch tournament (de Melo et al. 2019) and batch (ε-)lexicase (Aenugu & Spector 2019, Geiger et al. 2024):
 # training cases in batches of this size; batch tournament: cases shuffled (BTSS) or sorted by difficulty (BTS)
@@ -93,6 +103,7 @@ max_tree_size = 100                     # nodes (with "Depth + size limit")
 elitism = 0                             # best individuals copied unchanged into the next generation
 fitness_function = "MSE"                # symbolic regression: "MSE" | "MAE" | "RMSE" | "MSE + linear scaling"
 erc_lo, erc_hi = -1, 1                  # symbolic regression: integer random constants
+synthesis_fitness = "Solved cases"      # program synthesis: "Solved cases" | "Mean error" | "Mean squared error"
 seed = 0                                # 0 = random; otherwise runs are reproducible
 parameter_control = "None"              # change parameters during a run (operators.BUILTIN["control"] or custom)
 
@@ -103,7 +114,7 @@ exp_seed = 1                            # run r uses seed exp_seed + r
 
 # App behaviour
 plot_adjust = True
-inter_gen_pause = 0.5
+inter_gen_pause = 0.2
 show_advanced = False                   # Additional Parameters: advanced settings shown
 expert_mode = False                     # number fields instead of sliders
 # Compiled evaluation of regression trees and lexicase selection (fast.py); no effect
@@ -117,11 +128,21 @@ window_width = 1490
 window_height = 1025
 WINDOW_KEYS = ("window_width", "window_height")
 
-# Data sets (filled by problems.make_training_set / make_validation_set)
+# Data sets (filled by problems.make_data)
 training_X = []   # list of input tuples: (x,) or (x, y)
 training_y = []
 validation_X = []
 validation_y = []
+test_X = []
+test_y = []
+DATA_KEYS = ("training_X", "training_y", "validation_X", "validation_y", "test_X", "test_y")
+# what the data of a run are made from (sizes, noise, outliers, how the validation set is made)
+DATA_SETTING_KEYS = ("training_set_size", "noise_intensity", "outlier_share", "validation_set_size",
+                     "validation_share", "test_set_size")
+
+
+def data_settings():
+    return {key: globals()[key] for key in DATA_SETTING_KEYS}
 
 _here = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(_here, "LICENSE.txt"), encoding="utf-8") as _f:
@@ -130,12 +151,12 @@ with open(os.path.join(_here, "LICENSE.txt"), encoding="utf-8") as _f:
 RUN_SETTING_KEYS = [
     "target_function", "generations", "population_size", "crossover_probability",
     "mutation_probability", "add_func", "sub_func", "mul_func", "protectedDiv_func",
-    "analyticQuotient_func", "neg_func", "sin_func", "cos_func", "int101_erc",
+    "analyticQuotient_func", "neg_func", "sin_func", "cos_func", "iflte_func", "int101_erc",
     "selection_method", "tourn_size", "parsimony_size", "double_tournament_order", "lexicase_epsilon", "downsampling", "ds_rate", "parent_sampling_rate", "distance_interval", "outlier_rate", "case_batch_size",
     "batch_order", "initialization", "min_initial_tree_depth",
     "max_initial_tree_depth", "max_tree_depth", "crossover_type", "inner_node_probability", "mutation_type",
     "subtree_min_depth", "subtree_max_depth", "subtree_method", "ephemeral_mode", "bloat_control",
-    "max_tree_size", "elitism", "fitness_function", "erc_lo", "erc_hi", "seed", "numba_acceleration", "deep_acceleration", "parameter_control", "training_X", "training_y", "validation_X", "validation_y",
+    "max_tree_size", "elitism", "fitness_function", "erc_lo", "erc_hi", "synthesis_fitness", "seed", "numba_acceleration", "deep_acceleration", "parameter_control", "training_X", "training_y", "validation_X", "validation_y", "test_X", "test_y",
     "ps_if", "ps_if_else", "ps_compare", "ps_bool", "ps_int", "ps_for_vec", "ps_for_range", "ps_str", "ps_vec",
     "logic_and", "logic_or", "logic_not", "logic_nand", "logic_nor", "logic_xor", "logic_xnor", "logic_if",
 ]
@@ -158,8 +179,9 @@ def run_settings():
 # --------------------------------------------------------------------------
 
 SETTINGS_FILE = os.path.join(_here, "settings.json")
-SAVED_KEYS = [k for k in RUN_SETTING_KEYS if k not in ("training_X", "training_y", "validation_X", "validation_y")] + [
-    "training_set_size", "noise_intensity", "validation_set_size", "outlier_share", "exp_runs", "exp_workers",
+SAVED_KEYS = [k for k in RUN_SETTING_KEYS if k not in DATA_KEYS] + [
+    "training_set_size", "noise_intensity", "outlier_share", "validation_set_size",
+    "validation_share", "test_set_size", "exp_runs", "exp_workers",
     "exp_seed", "plot_adjust", "inter_gen_pause", "show_advanced", "expert_mode", *WINDOW_KEYS]
 DEFAULTS = {key: globals()[key] for key in SAVED_KEYS}   # before anything is loaded
 
@@ -178,6 +200,9 @@ def load_settings():
         return
     if not isinstance(data, dict):
         return
+    if "test_set_size" not in data and "validation_set_size" in data:
+        # before 0.3 the held-out set was called validation set; it is the test set now
+        data["test_set_size"] = data.pop("validation_set_size")
     for key, value in data.items():
         if key not in DEFAULTS:
             continue
@@ -196,6 +221,9 @@ def load_settings():
         import operators
         if ok and key in operators.OPTIONS:
             ok = value in operators.OPTIONS[key]
+        if ok and key == "synthesis_fitness":
+            import gp
+            ok = value in gp.PS_FITNESS_FUNCTIONS
         if ok:
             globals()[key] = value
 

@@ -149,7 +149,7 @@ def identifier(name, used):
     if base[0].isdigit():
         base = "c_" + base
     reserved = set(keyword.kwlist) | set(synthesis.BLOCKS) | {"e", "x", "y", "add", "sub", "mul", "neg", "sin",
-                                                              "cos", "protectedDiv", "analyticQuotient", "True",
+                                                              "cos", "iflte", "protectedDiv", "analyticQuotient", "True",
                                                               "False", "erc"}
     if base in reserved:
         base += "_"

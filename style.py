@@ -11,6 +11,7 @@ MUTED = "#6F6D65"       # secondary text
 FAINT = "#A3A097"       # tertiary text, grid labels
 RULE = "#D9D4C7"        # hairlines
 RULE_SOFT = "#E8E4DA"   # grid lines inside plots
+ROW_HOVER = "#EAE5D7"   # table row under the mouse
 
 ACCENT = "#C8431D"      # vermilion: best individual, primary action
 ACCENT_DARK = "#A5350F"

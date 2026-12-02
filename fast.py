@@ -31,9 +31,9 @@ def _njit(fn):
 
 
 # opcodes of the tree programs
-ARG, CONST, ADD, SUB, MUL, PDIV, AQ, NEG, COS, SIN = range(10)
+ARG, CONST, ADD, SUB, MUL, PDIV, AQ, NEG, COS, SIN, IFLTE = range(11)
 PRIMITIVE_OPS = {"add": ADD, "sub": SUB, "mul": MUL, "protectedDiv": PDIV, "analyticQuotient": AQ,
-                 "neg": NEG, "cos": COS, "sin": SIN}
+                 "neg": NEG, "cos": COS, "sin": SIN, "iflte": IFLTE}
 
 
 def tree_program(individual, arg_index):
@@ -92,6 +92,10 @@ def run_raw(ops, vals, X):
                     failed[r] = True
                     break
                 stack[sp - 1] = math.cos(a) if op == COS else math.sin(a)
+            elif op == IFLTE:   # iflte(a, b, c, d): c if a <= b else d
+                v = stack[sp - 3] if stack[sp - 1] <= stack[sp - 2] else stack[sp - 4]
+                sp -= 3
+                stack[sp - 1] = v
             else:
                 a = stack[sp - 1]
                 b = stack[sp - 2]
@@ -147,6 +151,19 @@ def apply_raw(op, a, fa, b, fb):
 
 
 @_njit
+def apply_iflte(a, fa, b, fb, c, fc, d, fd):
+    """The iflte node on value vectors, as in run_raw (failed if any argument failed)."""
+    n = a.shape[0]
+    out = np.empty(n)
+    failed = np.empty(n, dtype=np.bool_)
+    for r in range(n):
+        f = fa[r] or fb[r] or fc[r] or fd[r]
+        out[r] = 0.0 if f else (c[r] if a[r] <= b[r] else d[r])
+        failed[r] = f
+    return out, failed
+
+
+@_njit
 def run_program(ops, vals, X):
     """Outputs of a tree program on every row of X, as GPExplore's Python evaluation gives
     them: NaN where the result is not finite or where Python would have raised an error
@@ -174,6 +191,10 @@ def run_program(ops, vals, X):
                     failed = True
                     break
                 stack[sp - 1] = math.cos(a) if op == COS else math.sin(a)
+            elif op == IFLTE:   # iflte(a, b, c, d): c if a <= b else d
+                v = stack[sp - 3] if stack[sp - 1] <= stack[sp - 2] else stack[sp - 4]
+                sp -= 3
+                stack[sp - 1] = v
             else:
                 a = stack[sp - 1]   # left argument
                 b = stack[sp - 2]   # right argument

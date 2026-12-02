@@ -3,7 +3,7 @@
     import gpexplore as gpx
 
     result = gpx.run("Pagie-1", selection_method="ROIDS", generations=30, seed=1)
-    print(result.best_expression, result.best_validation)
+    print(result.best_expression, result.best_test)
     result.save_plot("pagie.png")
 
 Everything saved in the GUI can be used by name: custom problems and data sets, custom
@@ -11,6 +11,12 @@ operators (e.g. selection_method="my_selection") and the switched-on custom func
 use_problem, use_operator and use_function make further ones available for one session (e.g.
 in an experiment script exported from the app's Experiments tab).
 Parameter names are those of the GUI settings (see gpexplore.parameters()).
+
+Data: the training set drives evolution, the validation set chooses the best individual of a run
+(synthetic benchmarks generate validation_set_size cases, imported data sets hold out validation_share of
+their training rows), the test set (test_set_size) only reports how well it generalizes.
+Since 0.3 validation_set_size is the size of that validation set; the held-out set that
+validation_set_size used to set is the test set (test_set_size).
 """
 
 import math
@@ -26,6 +32,7 @@ import numpy as np
 import config
 import experiments
 import gp
+import references
 import operators
 import plots
 import problems
@@ -97,21 +104,18 @@ def find_problem(name):
     raise KeyError(f"Unknown problem {name!r}. Available: {', '.join(problem_names())}")
 
 
-def _data(problem, train, test, noise, outliers, seed):
-    """Training and validation/test data; reproducible with a seed."""
-    if problem.kind != "sr":
-        try:
-            tr, te = problem.generate(train, test, seed=seed)
-        except TypeError:
-            tr, te = problem.generate(train, test)
-        return [i for i, _ in tr], [o for _, o in tr], [i for i, _ in te], [o for _, o in te]
+def _data(problem, data, seed):
+    """Training, validation and test data (see problems.make_data); reproducible with a seed."""
     state = np.random.get_state()
     if seed is not None:
         np.random.seed(seed)
     try:
-        return problems.make_data(problem, train, test, noise, outliers)
+        return problems.make_data_from(problem, data, seed=seed)
     finally:
         np.random.set_state(state)
+
+
+PS_DATA_KEYS = ("training_set_size", "validation_set_size", "test_set_size")
 
 
 def settings(problem, base=None, data_seed=0, functions=None, **params):
@@ -129,16 +133,22 @@ def settings(problem, base=None, data_seed=0, functions=None, **params):
         s[flag] = p.kind == "ps"
     for flag in synthesis.GATE_FLAGS:
         s[flag] = p.kind == "logic" and flag in getattr(p, "gates", ())
+    # program synthesis: the problem's own sizes, unless given (the generators make cases of any number)
+    if p.kind == "ps" and not getattr(p, "dataset", False):
+        s["training_set_size"], s["test_set_size"] = p.train_size, p.test_size
     s.update(params)
     # data the problem fixes itself (as in the app, whatever the parameters say)
-    if p.kind == "ps" or getattr(p, "dataset", False):
-        s["training_set_size"], s["validation_set_size"] = p.train_size, p.test_size
+    if getattr(p, "dataset", False):
+        s["training_set_size"], s["test_set_size"] = p.train_size, p.test_size
     elif p.kind == "logic":
         s["training_set_size"] = p.train_size
     if p.kind != "sr" or getattr(p, "dataset", False):
         s["noise_intensity"] = s["outlier_share"] = 0.0
     for key in operators.CHOICES:               # names used before a built-in choice was renamed
         s[key] = operators.canonical(s[key])
+    if s["synthesis_fitness"] not in gp.PS_FITNESS_FUNCTIONS:
+        raise ValueError(f"synthesis_fitness must be one of {', '.join(map(repr, gp.PS_FITNESS_FUNCTIONS))} "
+                         f"(got {s['synthesis_fitness']!r})")
     for key, allowed in operators.OPTIONS.items():
         if s[key] not in allowed:
             raise ValueError(f"{key} must be one of {', '.join(map(repr, allowed))} (got {s[key]!r})")
@@ -146,9 +156,8 @@ def settings(problem, base=None, data_seed=0, functions=None, **params):
         if s[op.setting] not in operators.BUILTIN[kind] and s[op.setting] not in operators.REGISTRY[kind]:
             raise ValueError(f"Unknown {op.title.lower()} {s[op.setting]!r}")
     s["target_function"] = p.expression
-    (s["training_X"], s["training_y"], s["validation_X"], s["validation_y"]) = _data(
-        p, int(s["training_set_size"]), int(s["validation_set_size"]), s["noise_intensity"], s["outlier_share"],
-        data_seed)
+    (s["training_X"], s["training_y"], s["validation_X"], s["validation_y"], s["test_X"], s["test_y"]) = _data(
+        p, {k: s[k] for k in config.DATA_SETTING_KEYS}, data_seed)
     s["problem"] = p
     if p.custom:   # worker processes may not know it
         s["problem_entry"] = problems.entry_of(p)
@@ -183,16 +192,21 @@ class Result:
         snap = self.snapshot
         self.best_expression = snap.best_expression
         self.best_size, self.best_depth = snap.best_size, snap.best_depth
-        self.best_training = snap.best_training[-1] if snap.best_training else math.nan
-        self.best_validation = snap.best_validation[-1] if snap.best_validation else math.nan
-        self.history = {"best_training": list(snap.best_training), "best_validation": list(snap.best_validation),
-                        "avg_training": list(snap.avg_training), "avg_validation": list(snap.avg_validation)}
+        # the best individual is the one with the best validation value; its test value is the result
+        last = lambda values: values[-1] if values else math.nan
+        self.best_training = last(snap.best_training)
+        self.best_validation = last(snap.best_validation)
+        self.best_test = last(snap.best_test)
+        self.history = {key: list(getattr(snap, key)) for key in
+                        ("best_training", "best_validation", "best_test", "avg_training", "avg_validation")}
 
     @property
     def series(self):
         """Every recorded value per generation (the columns of the raw CSV export)."""
-        return experiments.run_series({"train": self.history["best_training"],
+        return experiments.run_series({"kind": self.settings["problem"].kind,
+                                       "train": self.history["best_training"],
                                        "valid": self.history["best_validation"],
+                                       "test": self.history["best_test"],
                                        "avg_train": self.history["avg_training"],
                                        "avg_valid": self.history["avg_validation"],
                                        "dynamics": self.snapshot.dynamics})
@@ -200,19 +214,18 @@ class Result:
     def save_plot(self, path, view="error", size=(700, 450)):
         """Save a plot as PNG, PDF or SVG (by the file extension). view: "error" (curves of the
         best and average individual), "fit" (problem view), "tree" or a dynamics view
-        ("fitness", "size", "diversity", "selection", "variation", "blocks")."""
+        ("fitness", "gap", "size", "diversity", "selection", "variation", "blocks")."""
         if view not in PLOT_VIEWS:
             raise ValueError(f"view must be one of {', '.join(PLOT_VIEWS)}")
         s, snap, problem = self.settings, self.snapshot, self.settings["problem"]
         fmt = os.path.splitext(path)[1].lstrip(".").lower() or "png"
         with plots.output_format(fmt):
             if view == "error":
-                data = plots.render_error_plot(snap, s["generations"], True, size,
-                                               holdout={"sr": "validation", "ps": "test"}.get(problem.kind),
-                                               percent=problem.kind != "sr")
+                data = plots.render_error_plot(snap, s["generations"], True, size, kind=problem.kind)
             elif view == "fit":
                 data = plots.render_fit_plot(snap, problem, s["training_X"], s["training_y"], True, size,
-                                             test_size=len(s["validation_y"]), test_y=s["validation_y"])
+                                             test_size=len(s["test_y"]), test_y=s["test_y"],
+                                             val_X=s["validation_X"], val_y=s["validation_y"])
             elif view == "tree":
                 data = plots.render_tree(snap.best_nodes)[0]
             else:
@@ -223,7 +236,8 @@ class Result:
 
     def __repr__(self):
         return (f"<Result {problems.title(self.settings['problem'])}: {self.best_expression} "
-                f"(training {self.best_training:.4g}, validation {self.best_validation:.4g})>")
+                f"(training {self.best_training:.4g}, validation {self.best_validation:.4g}, "
+                f"test {self.best_test:.4g})>")
 
 
 def run(problem, base=None, data_seed=0, functions=None, **params):
@@ -253,24 +267,52 @@ class Experiment:
         self.problems = [find_problem(n) for n in names]
         self.runs, self.seed, self.base = int(runs), int(seed), base
         self.workers = workers or max(1, experiments.cpu_cores() - 1)
-        self.configs = []      # (label, params, problem it was made for, custom functions)
+        self.configs = []      # (label, params, problem it was made for, custom functions, function sets,
+        #                         data sizes on program synthesis problems)
         self.results = {}      # problem expression -> per configuration a list of run results
 
-    def add(self, label, problem=None, functions=None, **params):
+    def add(self, label, problem=None, functions=None, blocks=None, ps_data=None, **params):
         """A configuration: the parameters that differ from the defaults (or `base`).
         `problem`: the problem the configuration was made for (as in the app, where a configuration
         is added on the selected problem). On it, all parameters apply; on other problems the
         building blocks of program synthesis and Boolean logic are set for that problem.
+        `blocks`: the function set per problem, e.g. {"Koza-1": {"iflte_func": True}, "Even-3-Parity":
+        {"logic_not": False}} (switches of the Function tab; they replace what the rules above set).
+        `ps_data`: data sizes on the program synthesis problems, e.g. {"training_set_size": 50,
+        "test_set_size": 500} (keys training_set_size, validation_set_size, test_set_size); without them
+        each problem uses its own sizes (its training and test cases, the validation_set_size of the
+        parameters). The sizes in `params` act on the regression problems only.
         `functions`: names of the custom functions to use (default: all switched-on ones)."""
         unknown = set(params) - set(parameters())
         if unknown:
             raise ValueError(f"Unknown parameter(s) {', '.join(sorted(unknown))}; see gpexplore.parameters()")
+        switches = set(gp.SWITCH_FLAGS)
+        per_problem = {}
+        for name, flags in (blocks or {}).items():
+            wrong = set(flags) - switches
+            if wrong:
+                raise ValueError(f"Unknown function-set switch(es) {', '.join(sorted(wrong))}")
+            per_problem[find_problem(name).expression] = {k: bool(v) for k, v in flags.items()}
+        wrong = set(ps_data or {}) - set(PS_DATA_KEYS)
+        if wrong:
+            raise ValueError(f"Unknown ps_data key(s) {', '.join(sorted(wrong))}; allowed: {', '.join(PS_DATA_KEYS)}")
         origin = find_problem(problem) if problem is not None else None
-        self.configs.append((label, params, origin, functions))
+        self.configs.append((label, params, origin, functions, per_problem,
+                             {k: int(v) for k, v in (ps_data or {}).items()}))
         return self
 
-    def _settings(self, p, params, origin, functions):
-        """Settings of a configuration on problem p (the app's rules for other problems)."""
+    def _settings(self, p, params, origin, functions, blocks=None, ps_data=None):
+        """Settings of a configuration on problem p (the app's rules for other problems), with its
+        function set for p if one is given. On program synthesis problems the data sizes are the
+        problem's own or those of `ps_data`, not those in `params`."""
+        if p.kind == "ps":
+            params = {k: v for k, v in params.items() if k not in ("training_set_size", "test_set_size")}
+            params.update(ps_data or {})
+        s = self._rule_settings(p, params, origin, functions)
+        s.update((blocks or {}).get(p.expression, {}))
+        return s
+
+    def _rule_settings(self, p, params, origin, functions):
         if origin is None or origin.expression == p.expression:
             return settings(p.expression, self.base, self.seed, functions, **params)
         own = settings(origin.expression, self.base, self.seed, functions, **params)
@@ -300,7 +342,8 @@ class Experiment:
         report = progress if callable(progress) else (_print_progress if progress else None)
         jobs = []
         for p in self.problems:
-            per_config = [self._settings(p, params, origin, functions) for _, params, origin, functions in self.configs]
+            per_config = [self._settings(p, params, origin, functions, blocks, ps_data)
+                          for _, params, origin, functions, blocks, ps_data in self.configs]
             for r in range(self.runs):
                 for ci, s in enumerate(per_config):
                     jobs.append((p.expression, ci, r, (experiments.job_settings(s), p.expression, self.seed + r)))
@@ -377,11 +420,38 @@ class Experiment:
             f.write(data)
         return path
 
+    def _reference_groups(self):
+        """{group: [keys]} of the methods used (references.py)."""
+        done = [p for p in self.problems if self.results.get(p.expression)]
+        first = (done or self.problems)[0]
+        used = [self._settings(first, params, origin, functions, blocks, ps_data)
+                for _, params, origin, functions, blocks, ps_data in self.configs]
+        sr = next((p for p in done if p.kind == "sr"), None)   # function set as used on regression
+        if sr is not None and sr is not first:
+            for s, (_, params, origin, functions, blocks, ps_data) in zip(used, self.configs):
+                s["analyticQuotient_func"] = self._settings(sr, params, origin, functions, blocks, ps_data).get(
+                    "analyticQuotient_func")
+        if not any(p.kind == "sr" and not getattr(p, "dataset", False) for p in done):
+            for s in used:
+                s["outlier_share"] = 0   # outliers are only added to synthetic regression data
+        return references.used(used, done, len(self.configs))
+
+    def references(self):
+        """The references of the methods used, as text (one per line)."""
+        return "\n".join(references.text(k) for keys in self._reference_groups().values() for k in keys)
+
+    def to_bibtex(self, path):
+        """The references of the methods used as a BibTeX file."""
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(references.bibtex_file(self._reference_groups()))
+        return path
+
     def to_zip(self, path):
-        """Every plot of every problem as PNG (300 dpi) and PDF, in one ZIP file."""
+        """Every plot of every problem as PNG (300 dpi) and PDF, in one ZIP file, with references.bib."""
         generations = max(settings_value(self.base, params, "generations") for _, params, *_ in self.configs)
+        bib = references.bibtex_file(self._reference_groups())
         with open(path, "wb") as f:
-            f.write(plots.experiment_plots_zip(self._sets(), self.labels, generations))
+            f.write(plots.experiment_plots_zip(self._sets(), self.labels, generations, bib))
         return path
 
     def to_pdf(self, path):
@@ -404,8 +474,12 @@ class Experiment:
             sub = f"{problems.KIND_TITLES[kind]}  ·  {self.runs} runs per configuration  ·  configurations: " \
                   + ", ".join(labels)
             sections.append((name, sub, plots.experiment_report_plots(kind, groups, labels, generations)))
+        ranks = plots.report_ranks_section(self._sets(), labels)
+        if ranks is not None:
+            sections.append(ranks)
+        refs = [(group, [references.text(k) for k in keys]) for group, keys in self._reference_groups().items()]
         with open(path, "wb") as f:
-            f.write(plots.render_experiment_report(lines, sections))
+            f.write(plots.render_experiment_report(lines, sections, refs))
         return path
 
 
